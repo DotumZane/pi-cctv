@@ -668,9 +668,11 @@ buildVerticalTimeline=function(){
   if(content){content.style.height=`${verticalTimelineHeight}px`;content.style.minHeight=content.style.height}
   const scroll=document.querySelector('.vertical-timeline-scroll');
   if(!scroll||scroll.dataset.continuousDaysReady)return;
-  scroll.dataset.continuousDaysReady='true';
+  scroll.dataset.continuousDaysReady='true';scroll.dataset.camera=window.workspaceCamera||'';
   ensureVerticalTimelineZoomControls();
-  if(verticalTimelineHeight!==3600){rebuildVerticalTimelineLayers();void fillVerticalTimelineDays(null)}
+  // Draw today as a day layer like every other day, so periodic refreshes
+  // can repaint it in place.
+  rebuildVerticalTimelineLayers();if(verticalTimelineHeight!==3600)void fillVerticalTimelineDays(null);
   let wheelRemainder=0;
   scroll.addEventListener('wheel',event=>{if(event.ctrlKey||!event.deltaY)return;const pixels=timelineWheelPixels(event);if(event.deltaMode===0&&pixels===event.deltaY)return;event.preventDefault();wheelRemainder+=pixels;const whole=Math.trunc(wheelRemainder);wheelRemainder-=whole;if(whole)scroll.scrollTop+=whole},{passive:false});
   scroll.addEventListener('wheel',event=>{if(!event.ctrlKey||!event.deltaY)return;event.preventDefault();stepVerticalTimelineZoom(event.deltaY<0?1:-1)},{passive:false});
@@ -844,6 +846,38 @@ function ensureVerticalTimelineZoomControls(){
   heading.appendChild(group);
   updateVerticalTimelineZoomControls();
 }
+function paintVerticalTimelineRanges(layer,day){
+  layer.querySelectorAll('.vertical-timeline-range').forEach(range=>range.remove());
+  const dayLength=timelineDayLength(day.date);
+  day.records.forEach((record,recordIndex)=>{const start=verticalDayRecordStart(record,day.date),duration=verticalDayRecordDuration(record,recordIndex,day.records),range=document.createElement('span');range.className='vertical-timeline-range';range.style.top=`${Math.max(0,(1-(start+duration)/dayLength)*verticalTimelineHeight)}px`;range.style.height=`${Math.max(3,duration/dayLength*verticalTimelineHeight)}px`;range.title=formatTimelineTime(start);layer.appendChild(range)});
+}
+// The live view refreshes today's recordings every 30 seconds. Rebuilding
+// the whole timeline for that made it blank and redraw (and drop older
+// days); refresh today's records and coverage strip in place instead.
+async function refreshVerticalTimelineToday(id){
+  const today=localDateKey(new Date());
+  try{
+    const [response,settingsResponse]=await Promise.all([
+      api(`/api/recordings?camera_id=${encodeURIComponent(id)}&start=${encodeURIComponent(workspaceDayStart(today).toISOString())}&end=${encodeURIComponent(workspaceNextDate(today).toISOString())}`),
+      api('/api/nvr/settings')]);
+    if(!response.ok||window.workspaceCamera!==id)return;
+    const records=((await response.json()).recordings||[]).filter(record=>record.start&&localDateKey(record.start)===today).sort((a,b)=>new Date(a.start)-new Date(b.start));
+    if(settingsResponse.ok){const settings=(await settingsResponse.json()).settings||{};workspaceTimelineSegmentSeconds=Math.max(10,Number(settings.segment_seconds)||workspaceTimelineSegmentSeconds)}
+    const day=verticalTimelineLoadedDays.find(item=>item.date===today);if(!day)return;
+    day.records=records;day.loaded=true;
+    if(workspaceTimelineDate===today)workspaceTimelineRecords=records;
+    const layer=document.querySelector(`.vertical-timeline-day-layer[data-timeline-day="${today}"]`);
+    if(layer){layer.dataset.loading='false';paintVerticalTimelineRanges(layer,day)}
+  }catch{}
+}
+const loadCameraTimelineBeforeInPlace=typeof loadCameraTimeline==='function'?loadCameraTimeline:async()=>{};
+loadCameraTimeline=async function(id){
+  const scroll=document.querySelector('.vertical-timeline-scroll'),today=localDateKey(new Date());
+  if(scroll?.dataset.continuousDaysReady&&scroll.dataset.camera===id&&document.querySelector('#workspace-date')?.value===today&&verticalTimelineLoadedDays[0]?.date===today){
+    await refreshVerticalTimelineToday(id);return;
+  }
+  return loadCameraTimelineBeforeInPlace(id);
+};
 const verticalTimelineDayStyle=document.createElement('style');
 verticalTimelineDayStyle.textContent='.vertical-timeline-content .vertical-timeline-range{display:block;position:absolute;left:auto;right:4px;width:4px;border-radius:2px;background:#5b8def;opacity:.8;box-shadow:none;pointer-events:none;z-index:1}.vertical-timeline-heading{flex-wrap:wrap;gap:6px}.vertical-timeline-zoom{display:flex;flex-wrap:wrap;gap:2px;width:100%}.vertical-timeline-zoom button{flex:1 1 0;min-width:0;padding:3px 0;font-size:11px;line-height:1.2;border-radius:5px}.vertical-timeline-zoom button[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:#06101a}.vertical-timeline-label-band{position:absolute;inset:0;pointer-events:none}.vertical-timeline-day-layer{position:absolute;left:0;right:0}.vertical-timeline-day-layer[data-loading="true"]{background:linear-gradient(90deg,transparent,#ffffff05,transparent);background-size:200% 100%;animation:verticalTimelineLoading 1.2s linear infinite}.vertical-timeline-day-marker{position:absolute;left:42px;right:8px;z-index:2;padding:3px 5px;border-top:1px solid #ffffff24;color:var(--muted);font-size:9px;font-weight:700;letter-spacing:.04em;pointer-events:none;background:linear-gradient(90deg,#0b1118dd,transparent)}@keyframes verticalTimelineLoading{from{background-position:200% 0}to{background-position:-200% 0}}';
 document.head.appendChild(verticalTimelineDayStyle);

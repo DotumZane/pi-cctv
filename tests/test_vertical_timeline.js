@@ -226,7 +226,66 @@ async function checkZoom() {
   assert.ok(Math.abs(kept.seconds - 61000) < 300, `the selected time survives the 24h zoom (${kept.seconds})`);
 }
 
+async function checkInPlaceRefresh() {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'cctv', 'dashboard.html'), 'utf8');
+  const minimum = source.slice(source.indexOf('function verticalTimelineMinimumScroll('), source.indexOf('\nfunction verticalTimelineSecondsFromScroll('));
+  const paging = source.slice(source.indexOf('let verticalTimelineDayPaging='), source.indexOf('\nconst verticalTimelineDayStyle='));
+  const element = (className = '') => {
+    const node = { className, style: {}, dataset: {}, children: [], title: '',
+      appendChild(child) { node.children.push(child); return child; }, remove() { node.parent && (node.parent.children = node.parent.children.filter(c => c !== node)); },
+      setAttribute() {}, addEventListener() {},
+      querySelector(selector) {
+        const day = selector.match(/data-timeline-day="([^"]+)"/)?.[1];
+        return node.children.find(child => (day ? child.dataset.timelineDay === day : selector === `.${child.className}`)) || null;
+      },
+      querySelectorAll(selector) { return node.children.filter(child => selector === `.${child.className}`).map(child => { child.parent = node; return child; }); },
+      get childElementCount() { return node.children.length; } };
+    Object.defineProperty(node, 'textContent', { get() { return ''; }, set() { node.children = []; } });
+    return node;
+  };
+  const now = new Date(), key = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const today = key(now), yesterdayDate = new Date(now); yesterdayDate.setDate(now.getDate() - 1); const yesterday = key(yesterdayDate);
+  const content = element('vertical-timeline-content');
+  const scroll = { scrollTop: 0, clientHeight: 600, dataset: { continuousDaysReady: 'true', camera: 'cam' }, scrollHeight: 7200 };
+  const input = { value: today };
+  const document = {
+    querySelector(selector) {
+      if (selector === '.vertical-timeline-scroll') return scroll;
+      if (selector === '.vertical-timeline-content') return content;
+      if (selector === '#workspace-date') return input;
+      const day = selector.match(/data-timeline-day="([^"]+)"/)?.[1];
+      if (day) return content.querySelector(`[data-timeline-day="${day}"]`);
+      return null;
+    },
+    querySelectorAll() { return []; }, createElement() { return element(); }, createDocumentFragment() { const f = element(); return f; },
+  };
+  const at = minutes => new Date(new Date(`${today}T00:00:00`).getTime() + minutes * 60000).toISOString();
+  let rebuilds = 0;
+  const globals = { document, window: { workspaceCamera: 'cam' }, workspaceTimelineDate: today, workspaceTimelineRecords: [],
+    workspaceTimelineLastValue: 0, workspaceTimelineSegmentSeconds: 30, verticalTimelineHeight: 3600, verticalTimelineProgrammatic: false,
+    verticalTimelineUserScrolling: false, localDateKey: value => key(new Date(value)), workspaceDayStart: day => new Date(`${day}T00:00:00`),
+    workspaceNextDate: day => new Date(new Date(`${day}T00:00:00`).getTime() + 86400000), timelineDayLength: () => 86400,
+    formatTimelineTime: value => String(value), buildVerticalTimeline() {}, requestAnimationFrame() {}, console, setTimeout, clearTimeout,
+    loadCameraTimeline: async () => { rebuilds++; },
+    api: async url => url.includes('/api/nvr/settings') ? { ok: true, json: async () => ({ settings: { segment_seconds: 30 } }) }
+      : { ok: true, json: async () => ({ recordings: [{ start: at(600), duration: 30 }, { start: at(601), duration: 30 }, { start: at(602), duration: 30 }] }) } };
+  vm.createContext(globals);
+  vm.runInContext(minimum + '\n' + paging, globals);
+  vm.runInContext(`verticalTimelineLoadedDays=[{date:${JSON.stringify(today)},records:[]},{date:${JSON.stringify(yesterday)},records:[],loaded:true}];rebuildVerticalTimelineLayers();`, globals);
+  const layersBefore = content.children.filter(child => child.dataset.timelineDay).length;
+  await globals.loadCameraTimeline('cam');
+  assert.equal(rebuilds, 0, 'the live refresh does not rebuild the timeline');
+  assert.equal(content.children.filter(child => child.dataset.timelineDay).length, layersBefore, 'loaded days stay in place');
+  assert.equal(vm.runInContext('verticalTimelineLoadedDays.length', globals), 2, 'older days are kept');
+  const layer = content.querySelector(`[data-timeline-day="${today}"]`);
+  assert.equal(layer.children.filter(child => child.className === 'vertical-timeline-range').length, 3, "today's coverage is repainted");
+  assert.equal(globals.workspaceTimelineRecords.length, 3, 'playback sees the new recordings');
+  // A different camera or date still reloads normally.
+  await globals.loadCameraTimeline('other');
+  assert.equal(rebuilds, 1);
+}
+
 const yesterday = new Date(); yesterday.setDate(yesterday.getDate() - 1);
 const key = date => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-Promise.resolve().then(checkWheelSensitivity).then(checkRecordedDuration).then(() => checkLiveEdge(key(new Date()))).then(() => checkLiveEdge(key(yesterday))).then(checkHistoryRetry).then(checkZoom)
+Promise.resolve().then(checkWheelSensitivity).then(checkRecordedDuration).then(() => checkLiveEdge(key(new Date()))).then(() => checkLiveEdge(key(yesterday))).then(checkHistoryRetry).then(checkZoom).then(checkInPlaceRefresh)
   .catch(error => { console.error(error); process.exitCode = 1; });
