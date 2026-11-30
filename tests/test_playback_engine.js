@@ -292,8 +292,9 @@ async function zoomSelectsDensity() {
   env.draws.length = 0;
   // 4h zoom: one wheel notch is 24 s; notches 16 ms apart are 1500 s/s.
   for (let i = 1; i <= 12; i++) await env.move(21700 + i * 24);
-  const moving = env.draws.filter(draw => draw.source?.id).slice(3);
-  assert.ok(moving.length > 0 && moving.every(draw => env.level(draw) === 'coarse'), 'the moving 4h zoom uses 15 s frames');
+  // Once the speed estimate has caught up, a fast flick uses 15 s frames.
+  const moving = env.draws.filter(draw => draw.source?.id).slice(6);
+  assert.ok(moving.length > 0 && moving.every(draw => env.level(draw) === 'coarse'), 'a fast flick at the 4h zoom uses 15 s frames');
   env.advance(400);
   await env.frames(30);
   assert.ok(['fine', 'main'].includes(env.shownLevel()), `at rest the 4h zoom sharpens (${env.shownLevel()})`);
@@ -311,6 +312,18 @@ async function zoomSelectsDensity() {
   const levels = env.metrics().levels;
   assert.ok(levels.video > 0 && levels.fine > 0 && levels.coarse > 0, JSON.stringify(levels));
   assert.equal(env.proxies[0].currentTime, 11.5, 'the decoder seeks to the sub-second cursor position');
+}
+
+async function zoomedOutNormalScrollingStaysSharp() {
+  // 4h zoom: a wheel notch (24 s) every 200 ms is 120 footage seconds per
+  // second, well within what per-second sheets keep up with.
+  const env = harness({ records: makeRecords(21600, 40), zoom: 3600 });
+  await env.move(21700, { stepMs: 200, frames: 4 });
+  env.draws.length = 0;
+  for (let i = 1; i <= 10; i++) await env.move(21700 + i * 24, { stepMs: 200, frames: 4 });
+  const sheets = env.draws.filter(draw => draw.source?.id);
+  assert.ok(sheets.length >= 5, `frames follow the scroll (${sheets.length})`);
+  assert.ok(sheets.every(draw => env.level(draw) === 'fine'), 'normal scrolling at the 4h zoom shows 256x144 per-second frames');
 }
 
 async function sourceConsistency() {
@@ -599,7 +612,7 @@ async function gridPreviews() {
 }
 
 Promise.resolve()
-  .then(forwardAndReverse).then(rapidDirectionChanges).then(wheelGestureCommitsOnce).then(zoomSelectsDensity)
+  .then(forwardAndReverse).then(rapidDirectionChanges).then(wheelGestureCommitsOnce).then(zoomSelectsDensity).then(zoomedOutNormalScrollingStaysSharp)
   .then(sourceConsistency).then(segmentBoundaries).then(cacheMisses).then(scrubToPlayback).then(speedSurvivesSegmentSwitch).then(preloadWhileScrollingSlowly).then(seamlessSegmentSwitch).then(gridPreviews).then(missingRecordingsAndPreviews)
   .then(() => { console.log('Playback engine checks passed'); process.exit(0); })
   .catch(error => { console.error(error); process.exit(1); });

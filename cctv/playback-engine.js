@@ -22,11 +22,11 @@
   const debug = new URLSearchParams(location.search).has('debugPlayback');
   const FINE = 'fine', COARSE = 'coarse', VIDEO = 'video';
   const INTERVAL = { fine: 1, coarse: 15, video: 1 / 30 };
-  // Timeline seconds per pixel up to which per-second sheets are used, and
-  // the cursor speed (footage seconds per second) up to which they are
-  // fetched: 600 s/s is 20 segment sheets (about 2 MB) per second. When a
-  // sheet is late, the coarse frame near the cursor stands in for it.
-  const FINE_MAX_SPP = 10, FINE_MAX_SPEED = 600;
+  // Per-second sheets (256x144) are used at every zoom while the cursor
+  // moves at up to 600 footage seconds per second, about 20 segment sheets
+  // (2 MB) a second. Faster flicks use the 160x90 15-second frames, which
+  // also stand in for a per-second sheet that is late.
+  const FINE_MAX_SPEED = 600;
   // Detailed zooms decode the recording itself for sub-second positions.
   const VIDEO_MAX_SPP = 0.6, VIDEO_MAX_SPEED = 30;
   const LIMITS = { decodedFine: 16, decodedCoarse: 4, sheetFetches: 4, manifestFetches: 3, decodes: 2 };
@@ -238,7 +238,7 @@
     const spp = secondsPerPixel(), speed = Math.abs(state.velocity);
     if (spp <= VIDEO_MAX_SPP && speed <= VIDEO_MAX_SPEED && isMp4(state.cursor.record)) return VIDEO;
     // A cursor at rest always gets per-second frames, whatever the zoom.
-    if ((spp <= FINE_MAX_SPP && speed <= FINE_MAX_SPEED) || speed === 0) return FINE;
+    if (speed <= FINE_MAX_SPEED) return FINE;
     return COARSE;
   }
   // Sharper sources win ties: the 160x90 track, 256x144 track, full video.
@@ -1174,10 +1174,6 @@
   // four cameras. While it moves, each tile shows that camera's preview frame
   // on its own overlay; the overlay stays until the tile's player shows the
   // committed position.
-  function gridSecondsPerPixel() {
-    return typeof multiContinuousHeight === 'number' && multiContinuousHeight > 0 ? 86400 / multiContinuousHeight : 24;
-  }
-
   function gridTile(camera) {
     const known = grid.tiles.get(camera);
     if (known?.video.isConnected) return known;
@@ -1264,9 +1260,10 @@
     if (!grid.active || grid.t === null) return;
     const now = performance.now();
     if (now - grid.lastInputAt > REST_AFTER_MS) grid.velocity = 0;
-    const speed = Math.abs(grid.velocity), spp = gridSecondsPerPixel();
-    // The grid has no per-tile decoder; at rest it uses per-second frames.
-    const level = speed === 0 || (spp <= FINE_MAX_SPP && speed <= FINE_MAX_SPEED) ? FINE : COARSE;
+    const speed = Math.abs(grid.velocity);
+    // The grid has no per-tile decoder; like the single view it uses
+    // per-second frames unless the cursor moves very fast.
+    const level = speed <= FINE_MAX_SPEED ? FINE : COARSE;
     const other = level === FINE ? COARSE : FINE, bound = INTERVAL[level] * 1.5 + speed * 0.25;
     const wanted = new Map(), share = 1 / Math.max(1, grid.cameras.length);
     for (const camera of grid.cameras) {
