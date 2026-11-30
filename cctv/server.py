@@ -142,13 +142,17 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         body = path.read_bytes()
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("ETag", etag)
-        self.send_header("Cache-Control", cache)
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache)
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # The browser dropped a preview it no longer needs (scrolled past).
+            self.close_connection = True
 
     def viewer_restricted_path(self, path: str) -> bool:
         """Keep viewer sessions limited to camera viewing and recordings."""

@@ -38,6 +38,10 @@ _build_slot = threading.BoundedSemaphore(1)
 _manifest_lock = threading.Lock()
 _manifest_cache: OrderedDict[tuple[str, int], dict] = OrderedDict()
 _coarse_lock = threading.Lock()
+_coarse_hour_locks: dict[tuple[str, str, int], threading.Lock] = {}
+# Hour manifests, reused until a folder they were built from changes.
+_hour_lock = threading.Lock()
+_hour_cache: OrderedDict[tuple[str, str, int], tuple[tuple, float, dict]] = OrderedDict()
 _PTS = re.compile(r"Parsed_showinfo.*?\bpts_time:\s*(-?[0-9.]+)")
 
 
@@ -238,9 +242,8 @@ def _segment_manifest(directory: Path) -> dict | None:
 
 
 def _hour_sources(root: Path, camera: str, hour: int) -> list[tuple[float, Path]]:
-    days = {datetime.fromtimestamp(stamp).astimezone().strftime("%Y-%m-%d") for stamp in (hour - 3600, hour, hour + 3599)}
     found = []
-    for day in sorted(days):
+    for day in _hour_days(hour):
         try:
             names = os.listdir(root / camera / day)
         except OSError:
@@ -257,7 +260,50 @@ def _hour_sources(root: Path, camera: str, hour: int) -> list[tuple[float, Path]
     return found
 
 
+def _hour_days(hour: int) -> list[str]:
+    return sorted({datetime.fromtimestamp(stamp).astimezone().strftime("%Y-%m-%d") for stamp in (hour - 3600, hour, hour + 3599)})
+
+
+def _hour_validator(root: Path, camera: str, hour: int) -> tuple:
+    """Modification times of the folders an hour manifest is built from.
+
+    Adding, finalizing or removing a recording, or writing or removing a
+    preview, changes one of these, so a matching validator means the cached
+    manifest is still current. A handful of stat calls replaces hundreds.
+    """
+    stamps = []
+    for day in _hour_days(hour):
+        for folder in (root / camera / day, root / PREVIEW_ROOT / camera / day):
+            try:
+                stamps.append(folder.stat().st_mtime_ns)
+            except OSError:
+                stamps.append(-1)
+    return tuple(stamps)
+
+
 def hour_manifest(root: Path, camera: str, hour: int, now: float | None = None) -> dict:
+    """Cached wrapper around build_hour_manifest."""
+    now = time.time() if now is None else now
+    key = (str(root), camera, hour)
+    validator = _hour_validator(root, camera, hour)
+    # Recent hours also change state with time alone (a segment closing),
+    # so they are rebuilt at least every 10 seconds.
+    max_age = 10 if hour + 3600 > now - 120 else float("inf")
+    with _hour_lock:
+        cached = _hour_cache.get(key)
+        if cached and cached[0] == validator and now - cached[1] < max_age:
+            _hour_cache.move_to_end(key)
+            return dict(cached[2])
+    manifest = build_hour_manifest(root, camera, hour, now)
+    with _hour_lock:
+        _hour_cache[key] = (validator, now, manifest)
+        _hour_cache.move_to_end(key)
+        while len(_hour_cache) > 2048:
+            _hour_cache.popitem(last=False)
+    return dict(manifest)
+
+
+def build_hour_manifest(root: Path, camera: str, hour: int, now: float | None = None) -> dict:
     """List every preview frame in [hour, hour + 3600) with absolute times."""
     now = time.time() if now is None else now
     segments, pending, coarse = [], [], []
@@ -321,7 +367,13 @@ def coarse_sheet(root: Path, camera: str, hour: int) -> tuple[Path, str] | None:
         return None
     cache_dir = root / PREVIEW_ROOT / camera / ".hours"
     target = cache_dir / f"{hour}-{entry['version']}.jpg"
+    if target.is_file():
+        return target, entry["version"]
+    # Builds of different hours run side by side; a second request for the
+    # same hour waits for the first build and then reuses it.
     with _coarse_lock:
+        lock = _coarse_hour_locks.setdefault((str(root), camera, hour), threading.Lock())
+    with lock:
         if target.is_file():
             return target, entry["version"]
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -346,6 +398,72 @@ def coarse_sheet(root: Path, camera: str, hour: int) -> tuple[Path, str] | None:
         finally:
             listing.unlink(missing_ok=True)
             temporary.unlink(missing_ok=True)
+
+
+_coarse_done: set[tuple[str, str, int]] = set()
+_day_hours: dict[str, tuple[int, set[int]]] = {}
+
+
+def _hours_in_day(root: Path, folder: Path) -> set[int]:
+    """Hours that have recordings in a day folder, re-listed only when it changes."""
+    try:
+        stamp = folder.stat().st_mtime_ns
+    except OSError:
+        return set()
+    cached = _day_hours.get(str(folder))
+    if cached and cached[0] == stamp:
+        return cached[1]
+    hours = set()
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return set()
+    for name in names:
+        if name.endswith((".mp4", ".mkv")) and not name.startswith("."):
+            start = segment_start(root, folder / name)
+            if start is not None:
+                hours.add(int(start // 3600) * 3600)
+    _day_hours[str(folder)] = (stamp, hours)
+    return hours
+
+
+def prebuild_coarse_sheet(root: Path, now: float | None = None) -> bool:
+    """Build one missing hour sheet for an hour that has finished recording.
+
+    Run by the background indexer when no segment is waiting, so scrubbing
+    finds the sheets ready instead of building them on request.
+    Returns True when a sheet was built.
+    """
+    now = time.time() if now is None else now
+    latest = int(now // 3600) * 3600 - 3600  # the last fully finished hour
+    try:
+        cameras = sorted(entry.name for entry in os.scandir(root) if entry.is_dir() and not entry.name.startswith("."))
+    except OSError:
+        return False
+    for camera in cameras:
+        hours = set()
+        try:
+            days = sorted((entry.name for entry in os.scandir(root / camera) if entry.is_dir()), reverse=True)
+        except OSError:
+            continue
+        for day in days:
+            hours |= _hours_in_day(root, root / camera / day)
+        for hour in sorted(hours, reverse=True):
+            key = (str(root), camera, hour)
+            if hour >= latest or key in _coarse_done:
+                continue
+            manifest = hour_manifest(root, camera, hour, now)
+            entry = manifest["coarse"]
+            if not entry or any(item["state"] != "failed" for item in manifest["pending"]):
+                continue  # wait until every segment of the hour is indexed
+            target = root / PREVIEW_ROOT / camera / ".hours" / f"{hour}-{entry['version']}.jpg"
+            if target.is_file():
+                _coarse_done.add(key)
+                continue
+            built = coarse_sheet(root, camera, hour) is not None
+            _coarse_done.add(key)
+            return built
+    return False
 
 
 def preview_size(root: Path, recording: Path) -> int:

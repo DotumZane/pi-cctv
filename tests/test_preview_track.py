@@ -11,6 +11,7 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
+import unittest.mock
 
 from cctv import __agent_version__
 from cctv.fleet import FleetAgentUpdateCoordinator, FleetOsUpdateCoordinator
@@ -86,6 +87,33 @@ class PreviewTrackTests(unittest.TestCase):
         self.assertAlmostEqual(mp4_duration(source), 30, delta=0.5)
         self.assertEqual(source.stat().st_mtime_ns, modified)
         self.assertTrue(preview_ready(source, preview_dir(self.root, source)))
+
+    def test_hour_index_is_cached_until_its_folders_change(self):
+        from cctv import preview_track
+        first = make_segment(self.root, self.hour)
+        build_segment_preview(self.root, first)
+        manifest = hour_manifest(self.root, "cam-1", self.hour)
+        self.assertEqual(len(manifest["segments"]), 1)
+        with unittest.mock.patch.object(preview_track, "build_hour_manifest", side_effect=AssertionError("rebuilt")):
+            self.assertEqual(hour_manifest(self.root, "cam-1", self.hour)["segments"], manifest["segments"],
+                             "an unchanged hour is served from memory")
+        time.sleep(0.01)
+        second = make_segment(self.root, self.hour + 30)
+        build_segment_preview(self.root, second)
+        self.assertEqual(len(hour_manifest(self.root, "cam-1", self.hour)["segments"]), 2,
+                         "a new segment and preview invalidate the cached hour")
+
+    def test_finished_hours_get_their_overview_sheet_in_advance(self):
+        from cctv.preview_track import prebuild_coarse_sheet
+        source = make_segment(self.root, self.hour)
+        build_segment_preview(self.root, source)
+        self.assertTrue(prebuild_coarse_sheet(self.root))
+        version = hour_manifest(self.root, "cam-1", self.hour)["coarse"]["version"]
+        self.assertTrue((self.root / ".preview-track" / "cam-1" / ".hours" / f"{self.hour}-{version}.jpg").is_file())
+        self.assertFalse(prebuild_coarse_sheet(self.root), "nothing left to build")
+        current = make_segment(self.root, int(time.time() // 3600) * 3600 - 3600 + 60)
+        build_segment_preview(self.root, current)
+        self.assertFalse(prebuild_coarse_sheet(self.root), "the hour still being recorded is built on request")
 
     def test_sparse_keyframes_fall_back_to_one_frame_per_second(self):
         source = make_segment(self.root, self.hour, seconds=20, gop=100)

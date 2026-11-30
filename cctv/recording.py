@@ -390,6 +390,15 @@ class RecorderSupervisor:
         except Exception:
             pass
 
+    def _coarse_finished(self, future) -> None:
+        # Keep going straight to the next missing sheet; when none is left,
+        # wait for the normal poll.
+        try:
+            if future.result():
+                self._preview_wake.set()
+        except Exception:
+            pass
+
     def _run(self) -> None:
         last_cleanup = 0.0
         while not self._stop.is_set():
@@ -446,11 +455,15 @@ class RecorderSupervisor:
                 # opening another camera connection. The worker thread is the
                 # persistent indexer; FFmpeg runs once per closed segment.
                 if space_available and (not self._preview_job or self._preview_job.done()):
-                    from .preview_track import build_segment_preview, next_preview_source
+                    from .preview_track import build_segment_preview, next_preview_source, prebuild_coarse_sheet
                     source = next_preview_source(self.output_dir)
                     if source:
                         self._preview_job = self._preview_pool.submit(build_segment_preview, self.output_dir, source)
                         self._preview_job.add_done_callback(self._preview_finished)
+                    else:
+                        # Idle: prepare finished hours' overview sheets ahead of scrubbing.
+                        self._preview_job = self._preview_pool.submit(prebuild_coarse_sheet, self.output_dir)
+                        self._preview_job.add_done_callback(self._coarse_finished)
 
                 if time.monotonic() - last_cleanup >= 300:
                     prune_recordings(self.output_dir, retention)
