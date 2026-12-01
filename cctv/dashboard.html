@@ -988,10 +988,9 @@ function arrangeMonitorDetail(id){
   const address=network?.querySelector(':scope>p.notice:first-child');
   if(address){address.classList.add('device-network-address');address.removeAttribute('style');network.querySelector('h2')?.after(address)}
   const sections=[];
-  if(preview)sections.push(preview);
   if(health||maintenance||history||report)sections.push(title('Health and maintenance'),column([health,history]),column([maintenance,report]));
   if(identity||network||leftovers.length)sections.push(title('Settings'),column([identity,...leftovers]),column([network]));
-  if(log)sections.push(title('Activity'),log);
+  if(preview||log)sections.push(title('Activity'),...[preview,log].filter(Boolean));
   grid.classList.add('monitor-layout');
   grid.replaceChildren(...sections);
 }
