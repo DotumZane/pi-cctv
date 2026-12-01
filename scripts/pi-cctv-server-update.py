@@ -12,6 +12,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -73,10 +75,83 @@ def consume_request() -> dict | None:
     return payload
 
 
-def run(command: list[str], cwd: Path | None = None, timeout: int = 1800) -> tuple[int, str]:
-    result = subprocess.run(command, cwd=cwd, text=True, capture_output=True, timeout=timeout, check=False)
-    output = (result.stdout + result.stderr).strip()
-    return result.returncode, output[-12000:]
+def run(command: list[str], cwd: Path | None = None, timeout: int = 1800, on_line=None) -> tuple[int, str]:
+    if on_line is None:
+        result = subprocess.run(command, cwd=cwd, text=True, capture_output=True, timeout=timeout, check=False)
+        output = (result.stdout + result.stderr).strip()
+        return result.returncode, output[-12000:]
+    # Stream the output so a long build can report progress as it goes.
+    process = subprocess.Popen(command, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=1)
+    timer = threading.Timer(timeout, process.kill)
+    timer.start()
+    lines: list[str] = []
+    try:
+        for line in process.stdout:
+            lines.append(line)
+            if len(lines) > 4000:
+                del lines[:2000]
+            try:
+                on_line(line.rstrip("\n"))
+            except Exception:
+                pass
+        code = process.wait()
+    finally:
+        timer.cancel()
+    return code, "".join(lines).strip()[-12000:]
+
+
+# Update progress shown by the dashboard: (percent, stage) per step.
+STAGES = {
+    "checking": (3, "Checking the server checkout"),
+    "downloading": (8, "Downloading the update"),
+    "applying": (15, "Applying the update"),
+    "building": (20, "Building server services"),
+    "starting": (82, "Restarting server services"),
+    "packaging": (92, "Preparing software for the Pis"),
+}
+BUILD_STEP = re.compile(r"^#\d+ \[(?P<service>[\w.-]+) +(?P<step>\d+)/(?P<steps>\d+)\]")
+CONTAINER_LINE = re.compile(r"\bContainer \S+ +(Recreate|Recreated|Starting|Started|Running|Healthy|Waiting)")
+
+
+class ComposeProgress:
+    """Turn `docker compose up --build` output into a percentage.
+
+    Plain BuildKit output names each build step as "[service 3/8]"; the
+    share of steps reached across services moves the bar from 20 % to 80 %.
+    Container start lines move it to the restart stage.
+    """
+
+    def __init__(self, status: dict) -> None:
+        self.status = status
+        self.services: dict[str, tuple[int, int]] = {}
+        self.written = float("-inf")
+
+    def __call__(self, line: str) -> None:
+        match = BUILD_STEP.match(line)
+        if match:
+            service, step, steps = match["service"], int(match["step"]), int(match["steps"])
+            seen, _ = self.services.get(service, (0, steps))
+            self.services[service] = (max(seen, step), steps)
+            done = sum(step for step, _ in self.services.values())
+            total = sum(steps for _, steps in self.services.values()) or 1
+            set_stage(self.status, "building", 20 + 60 * done / total)
+        elif CONTAINER_LINE.search(line):
+            set_stage(self.status, "starting", max(self.status.get("progress", 0), 82))
+        else:
+            return
+        # Throttle status writes to about once a second.
+        moment = time.monotonic()
+        if moment - self.written >= 1:
+            self.written = moment
+            write_status(self.status)
+
+
+def set_stage(status: dict, stage: str, percent: float | None = None) -> None:
+    start, label = STAGES[stage]
+    value = start if percent is None else percent
+    # The bar never moves backwards within one update.
+    status["progress"] = int(max(status.get("progress", 0), min(99, value)))
+    status["stage"] = label
 
 
 def version_at(repo: Path, ref: str, name: str = "__version__") -> str | None:
@@ -237,11 +312,13 @@ def main() -> int:
         if not request:
             return 0
         request_id = request["id"]
-        status = {"request_id": request_id, "state": "running", "started_at": now(), "log": ""}
+        status = {"request_id": request_id, "state": "running", "started_at": now(), "log": "", "progress": 0}
         if request.get("action") not in {"update", "check"}:
             status.update(state="failed", finished_at=now(), error="Invalid update request")
             write_status(status)
             return 1
+        if request.get("action") == "update":
+            set_stage(status, "checking")
         write_status(status)
         try:
             config = json.loads(CONFIG.read_text())
@@ -254,6 +331,9 @@ def main() -> int:
             branch_code, branch = run(["git", "branch", "--show-current"], repo, timeout=30)
             if branch_code or branch != release:
                 raise RuntimeError(f"Server checkout must be on the {release} branch")
+            if request.get("action") == "update":
+                set_stage(status, "downloading")
+                write_status(status)
             fetch_code, fetch_log = run(["git", "fetch", "--prune", "origin", release], repo, timeout=180)
             status["log"] = fetch_log
             if fetch_code:
@@ -267,26 +347,32 @@ def main() -> int:
             status["current_version"] = version_at(repo, "HEAD")
             status["available_version"] = version_at(repo, f"origin/{release}")
             if request.get("action") == "check":
+                status.pop("progress", None)
                 status.update(state="idle", checked_at=now(), finished_at=now())
                 write_status(status)
                 return 0
+            set_stage(status, "applying")
+            write_status(status)
             if before != target:
                 merge_code, merge_log = run(["git", "merge", "--ff-only", f"origin/{release}"], repo, timeout=60)
                 status["log"] = (status["log"] + "\n" + merge_log).strip()[-12000:]
                 if merge_code:
                     raise RuntimeError("Update is not a fast-forward; manual recovery is required")
             status["message"] = "Building and starting server services"
+            set_stage(status, "building")
             write_status(status)
             # Start every service in the updated docker-compose.yml. This script
             # is the copy loaded before the merge, so a hard-coded service list
             # would miss services that the new code adds.
-            compose_code, compose_log = run(["docker", "compose", "up", "-d", "--build"], repo, timeout=1800)
+            compose_code, compose_log = run(["docker", "compose", "up", "-d", "--build"], repo, timeout=1800,
+                                            on_line=ComposeProgress(status))
             status["log"] = (status["log"] + "\n" + compose_log).strip()[-12000:]
             if compose_code:
                 raise RuntimeError("Docker Compose could not build and start the management service")
             final_code, final = run(["git", "rev-parse", "--short=12", "HEAD"], repo, timeout=30)
             final_commit = final if not final_code else target[:12]
             status["message"] = "Packaging software for this dashboard's Pis"
+            set_stage(status, "packaging")
             write_status(status)
             try:
                 published = publish_software(repo)
@@ -302,6 +388,8 @@ def main() -> int:
                 status["message"] = f"Server updated, but Pi software could not be packaged: {exc}"
             status.update(
                 state="succeeded",
+                progress=100,
+                stage="Update complete",
                 finished_at=now(),
                 updated_commit=final_commit,
                 current_commit=final_commit,
