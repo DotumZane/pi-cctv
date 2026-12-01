@@ -154,6 +154,13 @@ curl -fsSL https://raw.githubusercontent.com/DotumZane/pi-cctv/main/install.sh |
   --server http://SERVER:8080 --media-server MEDIA_SERVER --token ADMIN_TOKEN
 ```
 
+### Automatic updates and email notifications
+
+Open **System settings → Automation**.
+
+- **Automatic updates** run on the days and at the time you choose, in the selected time zone. Pick any of: Pi CCTV software, Pi OS packages, Ubuntu server packages, and server software. They run in that order, one Pi at a time, and nothing reboots automatically. Server software runs last because it restarts the dashboard; the run finishes after the server comes back. Ubuntu and server software need the host update helper (`scripts/install-server-updater.sh`). **Run selected updates now** starts the saved selection immediately.
+- **Email notifications** use your SMTP mail server (STARTTLS, SSL/TLS, or a plain local relay). Choose any of: a Pi going offline or coming back (after a delay you set), recording problems, automatic update results, and a daily summary. Use **Send test email** to check the settings. Alerts cover changes after notifications are turned on, and the saved SMTP password is never shown.
+
 ### New Pi: discover dashboards and adopt without a shared key
 
 On a fresh Pi OS Lite install, connect Ethernet to the CCTV LAN and install from the dashboard server. The Pi needs no internet access:

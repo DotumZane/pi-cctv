@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib import request as urllib_request
 
 from . import __agent_version__, __version__, pi_bootstrap
+from . import automation as automation_module
 from .fleet import FleetAgentUpdateCoordinator, FleetOsUpdateCoordinator
 from .recording import RecorderSupervisor, is_fragmented_mp4, mp4_duration, recording_schedule_active
 from .store import Store
@@ -191,13 +192,54 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"error": "device authentication required"}, HTTPStatus.UNAUTHORIZED)
         return False
 
+    def automation(self) -> "automation_module.AutomationService":
+        service = getattr(self.server, "automation", None)
+        if service is None:
+            service = automation_module.AutomationService(
+                self.store,
+                getattr(self.server, "fleet_agent_updater", None),
+                getattr(self.server, "fleet_os_updater", None),
+                Path(getattr(self.server, "host_update_dir", "/host-update")),
+                Path(getattr(self.server, "recordings_dir", "recordings")),
+                getattr(self.server, "recorder_supervisor", None),
+            )
+            self.server.automation = service  # type: ignore[attr-defined]
+        return service
+
+    def automation_update_status(self) -> dict:
+        service = self.automation()
+        schedule = automation_module.schedule_settings(self.store)
+        host_update_dir = Path(getattr(self.server, "host_update_dir", "/host-update"))
+        return {
+            "schedule": schedule,
+            "next_run": automation_module.next_scheduled_run(schedule),
+            "last_run": service.last_run(),
+            "running": service.running(),
+            "available": {
+                "agent": True,
+                "pi_os": True,
+                "ubuntu": (host_update_dir / "os-installed").is_file(),
+                "server": (host_update_dir / "installed").is_file(),
+            },
+        }
+
+    def email_status(self) -> dict:
+        state = self.automation().notification_state()
+        return {
+            "settings": automation_module.public_email_settings(automation_module.email_settings(self.store)),
+            "last_sent_at": state.get("last_sent_at"),
+            "last_subject": state.get("last_subject"),
+            "last_error": state.get("last_error") or "",
+            "last_error_at": state.get("last_error_at"),
+        }
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         if self.viewer_restricted_path(parsed.path):
             self.send_json({"error": "viewer access is limited to live camera views and recordings"}, HTTPStatus.FORBIDDEN)
             return
         if isinstance(self.connection, ssl.SSLSocket) and parsed.path in {
-            "/", "/timeline-enhancements.js", "/settings-enhancements.js", "/playback-engine.js", "/vendor/hls.light.min.js"
+            "/", "/timeline-enhancements.js", "/settings-enhancements.js", "/automation-settings.js", "/playback-engine.js", "/vendor/hls.light.min.js"
         }:
             self.send_json({"error": "dashboard is available over HTTP"}, HTTPStatus.NOT_FOUND)
             return
@@ -429,8 +471,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(content)
             return
-        if parsed.path == "/settings-enhancements.js":
-            content = (ROOT / "settings-enhancements.js").read_bytes()
+        if parsed.path in {"/settings-enhancements.js", "/automation-settings.js"}:
+            content = (ROOT / parsed.path.lstrip("/")).read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript; charset=utf-8")
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
@@ -469,6 +511,16 @@ class Handler(BaseHTTPRequestHandler):
             if not self.require_auth():
                 return
             self.send_json({"job": self.server.fleet_agent_updater.status()})  # type: ignore[attr-defined]
+            return
+        if parsed.path == "/api/automation/updates":
+            if not self.require_auth():
+                return
+            self.send_json(self.automation_update_status())
+            return
+        if parsed.path == "/api/notifications/email":
+            if not self.require_auth():
+                return
+            self.send_json(self.email_status())
             return
         if parsed.path == "/api/server/health":
             if not self.require_read_auth():
@@ -520,21 +572,7 @@ class Handler(BaseHTTPRequestHandler):
             devices = self.store.devices("camera")
             cameras = {camera["id"]: bool((entry := processes.get(camera["id"])) and entry[0].poll() is None) for camera in devices}
             running = bool(supervisor and supervisor._thread and supervisor._thread.is_alive())
-            settings = supervisor._settings() if supervisor else {}
-            alerts = []
-            if storage is None:
-                alerts.append("Recording storage is unavailable")
-            elif storage["free_bytes"] <= int(settings.get("min_free_gb", 5)) * 1024**3:
-                alerts.append("Recording paused: minimum free-space reserve reached")
-            if settings.get("recording_enabled", True) and not running:
-                alerts.append("Recorder service is unavailable")
-            if settings.get("recording_enabled", True) and running:
-                for camera in devices:
-                    if not settings.get("camera_recording", {}).get(camera["id"], True):
-                        continue
-                    schedule = settings.get("camera_schedules", {}).get(camera["id"], settings.get("recording_schedule", {}))
-                    if recording_schedule_active(schedule) and not cameras[camera["id"]]:
-                        alerts.append(f"{camera.get('name', camera['id'])}: recorder is not running")
+            alerts = automation_module.nvr_alerts(self.store, supervisor, root, storage, cameras)
             self.send_json({"storage": storage, "recordings_path": str(root), "recorder_running": running, "camera_processes": cameras, "alerts": alerts})
             return
         if parsed.path == "/api/nvr/settings":
@@ -1128,6 +1166,34 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         try:
+            if parsed.path == "/api/automation/updates/run":
+                if not self.require_auth():
+                    return
+                try:
+                    run = self.automation().start_run(trigger="manual")
+                except ValueError as exc:
+                    self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+                    return
+                self.send_json({"run": run}, HTTPStatus.ACCEPTED)
+                return
+            if parsed.path == "/api/notifications/email/test":
+                if not self.require_auth():
+                    return
+                payload = self.body()
+                try:
+                    settings = automation_module.validate_email_settings(
+                        {**payload, "enabled": True}, automation_module.email_settings(self.store))
+                except ValueError as exc:
+                    self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    self.automation().send_test(settings)
+                except Exception as exc:  # report SMTP failures to the administrator
+                    self.send_json({"error": f"Test email failed: {exc or exc.__class__.__name__}"}, HTTPStatus.BAD_GATEWAY)
+                    return
+                self.store.audit("notifications.email.test", "email", self.client_address[0], {"recipients": settings["recipients"]})
+                self.send_json({"ok": True, "recipients": settings["recipients"]})
+                return
             if parsed.path == "/api/fleet/os-update":
                 if not self.require_auth():
                     return
@@ -1161,46 +1227,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.require_auth():
                     return
                 host_update_dir = Path(getattr(self.server, "host_update_dir", "/host-update"))  # type: ignore[attr-defined]
-                if not (host_update_dir / "installed").is_file():
-                    self.send_json({"error": "The host update helper is not installed"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                status_code, status = automation_module.queue_host_request(host_update_dir, "server", "check" if parsed.path.endswith("/check") else "update")
+                if status_code != HTTPStatus.ACCEPTED:
+                    self.send_json(status, status_code)
                     return
-                for status_name, request_name in (("status.json", "request.json"), ("os-status.json", "os-request.json"), ("reboot-status.json", "reboot-request.json")):
-                    try:
-                        current = json.loads((host_update_dir / status_name).read_text())
-                    except (OSError, json.JSONDecodeError):
-                        current = {}
-                    if current.get("state") in {"queued", "running", "rebooting"} or (host_update_dir / request_name).exists():
-                        self.send_json({"error": "Another server maintenance action is already in progress", "state": current.get("state", "queued")}, HTTPStatus.CONFLICT)
-                        return
-                host_update_dir.mkdir(parents=True, exist_ok=True)
-                request_id = secrets.token_hex(16)
-                request_path = host_update_dir / "request.json"
-                if request_path.exists():
-                    self.send_json({"error": "A server update request is already queued"}, HTTPStatus.CONFLICT)
-                    return
-                descriptor, temporary = tempfile.mkstemp(prefix=".update-request-", dir=host_update_dir, text=True)
-                try:
-                    os.fchown(descriptor, -1, host_update_dir.stat().st_gid)
-                    os.fchmod(descriptor, 0o640)
-                    with os.fdopen(descriptor, "w") as stream:
-                        json.dump({"id": request_id, "action": "check" if parsed.path.endswith("/check") else "update"}, stream)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    status = {"request_id": request_id, "state": "queued", "requested_at": datetime.now(timezone.utc).isoformat()}
-                    (host_update_dir / "status.json").write_text(json.dumps(status) + "\n")
-                    os.replace(temporary, request_path)
-                except OSError:
-                    try:
-                        (host_update_dir / "status.json").write_text(json.dumps({"state": "idle"}) + "\n")
-                    except OSError:
-                        pass
-                    self.send_json({"error": "The host update request could not be written"}, HTTPStatus.SERVICE_UNAVAILABLE)
-                    return
-                finally:
-                    if os.path.exists(temporary):
-                        os.unlink(temporary)
+                request_id = status["request_id"]
                 self.store.audit("server.update.check" if parsed.path.endswith("/check") else "server.update.request", "server", self.client_address[0], {"request_id": request_id})
-                self.send_json({"ok": True, **status}, HTTPStatus.ACCEPTED)
+                self.send_json(status, HTTPStatus.ACCEPTED)
                 return
             if parsed.path == "/api/server/os-update":
                 if not self.store.user_count():
@@ -1209,38 +1242,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.require_auth():
                     return
                 host_update_dir = Path(getattr(self.server, "host_update_dir", "/host-update"))  # type: ignore[attr-defined]
-                if not (host_update_dir / "os-installed").is_file():
-                    self.send_json({"error": "The host OS update helper is not installed"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                status_code, status = automation_module.queue_host_request(host_update_dir, "ubuntu")
+                if status_code != HTTPStatus.ACCEPTED:
+                    self.send_json(status, status_code)
                     return
-                for status_name, request_name in (("status.json", "request.json"), ("os-status.json", "os-request.json"), ("reboot-status.json", "reboot-request.json")):
-                    try:
-                        current = json.loads((host_update_dir / status_name).read_text())
-                    except (OSError, json.JSONDecodeError):
-                        current = {}
-                    if current.get("state") in {"queued", "running", "rebooting"} or (host_update_dir / request_name).exists():
-                        self.send_json({"error": "Another server maintenance action is already in progress", "state": current.get("state", "queued")}, HTTPStatus.CONFLICT)
-                        return
-                request_id = secrets.token_hex(16)
-                request_path = host_update_dir / "os-request.json"
-                descriptor, temporary = tempfile.mkstemp(prefix=".os-update-request-", dir=host_update_dir, text=True)
-                try:
-                    os.fchown(descriptor, -1, host_update_dir.stat().st_gid)
-                    os.fchmod(descriptor, 0o640)
-                    with os.fdopen(descriptor, "w") as stream:
-                        json.dump({"id": request_id, "action": "os_update"}, stream)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    status = {"request_id": request_id, "state": "queued", "requested_at": datetime.now(timezone.utc).isoformat()}
-                    (host_update_dir / "os-status.json").write_text(json.dumps(status) + "\n")
-                    os.replace(temporary, request_path)
-                except OSError:
-                    self.send_json({"error": "The host OS update request could not be written"}, HTTPStatus.SERVICE_UNAVAILABLE)
-                    return
-                finally:
-                    if os.path.exists(temporary):
-                        os.unlink(temporary)
+                request_id = status["request_id"]
                 self.store.audit("server.os_update.request", "server", self.client_address[0], {"request_id": request_id})
-                self.send_json({"ok": True, **status}, HTTPStatus.ACCEPTED)
+                self.send_json(status, HTTPStatus.ACCEPTED)
                 return
             if parsed.path == "/api/server/reboot":
                 if not self.store.user_count():
@@ -1689,6 +1697,39 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
+        if parsed.path == "/api/automation/updates":
+            if not self.require_auth():
+                return
+            try:
+                schedule = automation_module.validate_schedule(self.body())
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self.store.set_system_setting(automation_module.AUTO_UPDATE_KEY, schedule)
+            self.store.audit("automation.updates.settings", "updates", self.client_address[0], schedule)
+            self.send_json(self.automation_update_status())
+            return
+        if parsed.path == "/api/notifications/email":
+            if not self.require_auth():
+                return
+            existing = automation_module.email_settings(self.store)
+            payload = self.body()
+            try:
+                settings = automation_module.validate_email_settings(payload, existing)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self.store.set_system_setting(automation_module.EMAIL_KEY, settings)
+            if settings["enabled"] and not existing.get("enabled"):
+                state = self.automation().notification_state()
+                state.pop("baseline", None)
+                self.store.set_system_setting(automation_module.NOTIFY_STATE_KEY, state)
+            self.store.audit("notifications.email.settings", "email", self.client_address[0], {
+                **automation_module.public_email_settings(settings),
+                "password_changed": payload.get("password", "") != "" or bool(payload.get("clear_password")),
+            })
+            self.send_json(self.email_status())
+            return
         if parsed.path == "/api/auth/password":
             current = self.session_user()
             if not current:
@@ -2186,6 +2227,11 @@ def main() -> None:
     setup_ap_enabled = bool(ap_profile.get("enabled"))
     httpd.recorder_supervisor = RecorderSupervisor(httpd.store, Path(args.recordings_dir))  # type: ignore[attr-defined]
     httpd.recorder_supervisor.start()  # type: ignore[attr-defined]
+    httpd.automation = automation_module.AutomationService(  # type: ignore[attr-defined]
+        httpd.store, httpd.fleet_agent_updater, httpd.fleet_os_updater,  # type: ignore[attr-defined]
+        Path(httpd.host_update_dir), Path(args.recordings_dir), httpd.recorder_supervisor,  # type: ignore[attr-defined]
+    )
+    httpd.automation.start()  # type: ignore[attr-defined]
     print(f"Pi CCTV server listening on http://{args.host}:{args.port}", flush=True)
     tls_httpd = None
     tls_thread = None
@@ -2207,6 +2253,7 @@ def main() -> None:
             "tls_ca_cert", "host_update_dir", "started_monotonic", "server_log_path",
             "fleet_os_updater",
             "fleet_agent_updater",
+            "automation",
         ):
             setattr(tls_httpd, key, getattr(httpd, key))
         tls_thread = threading.Thread(target=tls_httpd.serve_forever, name="https-api", daemon=True)
@@ -2228,6 +2275,7 @@ def main() -> None:
     finally:
         # Recorders first: they need the container's stop grace period.
         httpd.recorder_supervisor.stop()  # type: ignore[attr-defined]
+        httpd.automation.stop()  # type: ignore[attr-defined]
         print("NVR recorders stopped", flush=True)
         httpd.fleet_agent_updater.stop()  # type: ignore[attr-defined]
         httpd.fleet_os_updater.stop()  # type: ignore[attr-defined]
