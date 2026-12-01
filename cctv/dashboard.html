@@ -965,4 +965,37 @@ document.head.appendChild(cameraHardwareStyle);
 const openDeviceWithCameraStatus=window.openDevice;
 window.openDevice=async function(id){await openDeviceWithCameraStatus(id);const device=state.devices.find(item=>item.id===id),metrics=deviceMetadata(device).metrics||{},grid=document.querySelector('#device-detail-page .metric-grid');if(!grid||!['camera','monitor'].includes(device?.kind))return;const isCamera=device.kind==='camera',detected=metrics[isCamera?'camera_module_detected':'display_detected'],label=detected===true?(isCamera?'DETECTED':'DETECTED'):detected===false?(isCamera?'NOT DETECTED':'NOT DETECTED'):'NOT REPORTED',tone=detected===true?'online':detected===false?'offline':'muted';grid.insertAdjacentHTML('beforeend',`<div class="metric-card"><span>${isCamera?'Camera module':'Monitor display'}</span><strong class="camera-hardware-status ${tone}">${label}</strong></div>`) };
 </script>
+<script>
+// Monitor device page: arrange the cards into labelled sections with independent columns,
+// so no card is stretched to its neighbour's height or left half-width beside empty space.
+const monitorLayoutStyle=document.createElement('style');
+monitorLayoutStyle.textContent='.device-grid.monitor-layout{grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:start}.monitor-layout>.monitor-preview-card,.monitor-layout>.log-card,.monitor-layout>.device-section-title{grid-column:1/-1}.monitor-layout>.device-column{display:grid;gap:18px;align-content:start;min-width:0}.monitor-layout>.device-column>.device-card{grid-column:auto!important;min-width:0}.monitor-layout .device-section-title{margin:8px 2px -8px;font-size:.74rem;font-weight:750;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}.monitor-layout .metric-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,128px),1fr))}.monitor-layout .device-identity-card{padding:21px!important}.monitor-layout .device-identity-group{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.monitor-layout .device-identity-group>h3,.monitor-layout .device-identity-group>p{display:none}.monitor-layout .device-identity-actions{grid-column:1/-1}.monitor-layout .device-network-address{margin:-6px 0 14px}@media(max-width:950px){.device-grid.monitor-layout{grid-template-columns:minmax(0,1fr)!important}}@media(max-width:700px){.monitor-layout .device-identity-group{grid-template-columns:minmax(0,1fr)}}';
+document.head.appendChild(monitorLayoutStyle);
+function arrangeMonitorDetail(id){
+  const device=state.devices.find(item=>item.id===id),grid=document.querySelector('#device-detail-page .device-grid');
+  if(device?.kind!=='monitor'||!grid||grid.classList.contains('monitor-layout'))return;
+  const cards=[...grid.children].filter(item=>item.classList.contains('device-card')),
+    byTitle=title=>cards.find(card=>card.querySelector('h2')?.firstChild?.textContent.trim()===title),
+    preview=grid.querySelector('.monitor-preview-card'),log=grid.querySelector('.log-card'),
+    health=byTitle('System health'),maintenance=byTitle('Diagnostics & maintenance'),history=byTitle('Command history'),report=byTitle('Latest diagnostic report'),
+    identity=grid.querySelector('.device-identity-card'),network=byTitle('Network address'),
+    placed=new Set([preview,log,health,maintenance,history,report,identity,network]),
+    leftovers=cards.filter(card=>!placed.has(card)),
+    title=text=>Object.assign(document.createElement('h2'),{className:'device-section-title',textContent:text}),
+    column=items=>{const col=document.createElement('div');col.className='device-column';items.filter(Boolean).forEach(item=>col.append(item));return col};
+  const identityNote=identity?.querySelector('.panel-head .notice');
+  if(identityNote)identityNote.textContent='This name is shown in the dashboard and used as the Pi hostname.';
+  const address=network?.querySelector(':scope>p.notice:first-child');
+  if(address){address.classList.add('device-network-address');address.removeAttribute('style');network.querySelector('h2')?.after(address)}
+  const sections=[];
+  if(preview)sections.push(preview);
+  if(health||maintenance||history||report)sections.push(title('Health and maintenance'),column([health,history]),column([maintenance,report]));
+  if(identity||network||leftovers.length)sections.push(title('Settings'),column([identity,...leftovers]),column([network]));
+  if(log)sections.push(title('Activity'),log);
+  grid.classList.add('monitor-layout');
+  grid.replaceChildren(...sections);
+}
+const openDeviceBeforeMonitorLayout=window.openDevice;
+window.openDevice=async function(id){await openDeviceBeforeMonitorLayout(id);arrangeMonitorDetail(id)};
+</script>
 </body></html>
