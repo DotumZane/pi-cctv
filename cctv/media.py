@@ -21,14 +21,26 @@ def _camera_label(stream_url: str) -> str:
     return unquote(urlsplit(stream_url).path.rsplit("/", 1)[-1]) or "Camera"
 
 
+SPLASH_IMAGE = "/opt/pi-cctv/assets/rsg-monitor-splash.png"
+# The RSG logo fills the upper-middle of a white image; the reconnect message is
+# centred in the empty white band underneath it, in dark text so it reads on white.
+OFFLINE_TEXT_YPOS = 0.8
+
+
 def _offline_branch(index: int, label: str, width: int, height: int) -> str:
     # The standby source keeps the display and its dashboard preview alive even
     # when the RTSP source has not connected or has stopped delivering frames.
+    # It shows the RSG logo with the camera status underneath, so startup moves
+    # from the plain logo to the same logo with "reconnecting" text below it.
     heading = quote(f"{label} — Camera offline")
     return (
-        f"videotestsrc is-live=true pattern=black ! video/x-raw,width={width},height={height},pixel-aspect-ratio=1/1,framerate=5/1 ! "
+        f"filesrc location={quote(SPLASH_IMAGE)} ! pngdec ! videoconvert ! imagefreeze is-live=true ! "
+        "videoscale add-borders=true ! videoconvert ! "
+        f"video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1,framerate=5/1 ! "
         f"textoverlay name=cctv_offline_{index} text={heading} font-desc=\"Sans 20\" "
-        "halignment=center valignment=center ! queue max-size-buffers=2 leaky=downstream ! "
+        "color=0xff1f2a24 draw-outline=false draw-shadow=false shaded-background=false "
+        f"halignment=center valignment=position ypos={OFFLINE_TEXT_YPOS} line-alignment=center ! "
+        "queue max-size-buffers=2 leaky=downstream ! "
         f"cctv_selector_{index}.sink_0"
     )
 
@@ -176,7 +188,7 @@ def _preview_branch(preview_id: str, width: int, height: int) -> str:
 
 def _splash_branch(width: int, height: int) -> str:
     """Decode the bundled PNG logo in user space and fit it to the active display."""
-    splash = quote("/opt/pi-cctv/assets/rsg-monitor-splash.png")
+    splash = quote(SPLASH_IMAGE)
     return (
         f"filesrc location={splash} ! pngdec ! videoconvert ! imagefreeze is-live=true ! "
         f"videoscale add-borders=true ! video/x-raw,width={width},height={height},framerate=10/1 ! "
