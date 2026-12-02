@@ -25,14 +25,21 @@ class MetricHistoryStoreTests(unittest.TestCase):
     def tearDown(self):
         self.store.close()
 
-    def test_samples_at_most_once_per_minute(self):
+    def test_keeps_every_heartbeat_reading(self):
         start = datetime.now(timezone.utc) - timedelta(minutes=10)
         for seconds in range(0, 180, 5):
             beat(self.store, "cam-1", start + timedelta(seconds=seconds), temperature=40 + seconds / 100)
         samples = self.store.metric_history("cam-1")
-        self.assertEqual(len(samples), 3)
+        self.assertEqual(len(samples), 36)
         self.assertEqual(samples[0]["cpu_temperature_c"], 40.0)
+        self.assertEqual(samples[-1]["cpu_temperature_c"], 41.75)
         self.assertEqual(samples[0]["memory_used_percent"], 30.0)
+
+    def test_duplicate_post_in_same_second_is_ignored(self):
+        at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        beat(self.store, "cam-1", at)
+        beat(self.store, "cam-1", at)
+        self.assertEqual(len(self.store.metric_history("cam-1")), 1)
 
     def test_old_samples_are_pruned_and_filtered(self):
         current = datetime.now(timezone.utc)
@@ -81,8 +88,10 @@ class MetricHistoryApiTests(unittest.TestCase):
         status, body = self.get("/api/devices/cam-1/metrics?hours=24")
         self.assertEqual(status, 200)
         self.assertEqual(body["hours"], 24)
-        self.assertEqual(body["samples"][0]["cpu_temperature_c"], 51.5)
-        self.assertEqual(body["samples"][0]["memory_used_percent"], 42.0)
+        self.assertEqual(body["fields"], ["time", "cpu_temperature_c", "memory_used_percent"])
+        stamp, temperature, memory = body["points"][0]
+        self.assertAlmostEqual(stamp, (datetime.now(timezone.utc) - timedelta(minutes=5)).timestamp(), delta=5)
+        self.assertEqual((temperature, memory), (51.5, 42.0))
 
     def test_dashboard_script_is_served(self):
         connection = HTTPConnection("127.0.0.1", self.httpd.server_port)

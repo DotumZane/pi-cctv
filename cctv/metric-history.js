@@ -64,9 +64,10 @@
     current = null;
   }
 
-  function points(samples, metric) {
-    return samples
-      .map(sample => ({ t: Date.parse(sample.recorded_at), v: sample[metric] }))
+  function points(rows, metric) {
+    const column = metric === 'cpu_temperature_c' ? 1 : 2;
+    return rows
+      .map(row => ({ t: row[0] * 1000, v: row[column] }))
       .filter(point => Number.isFinite(point.t) && typeof point.v === 'number');
   }
 
@@ -112,7 +113,7 @@
     host.innerHTML = '';
     if (!current.loaded) { host.innerHTML = '<div class="metric-empty">Loading history…</div>'; return; }
     if (!data.length) {
-      host.innerHTML = `<div class="metric-empty">No history yet. The server keeps one sample a minute while this Pi is online, so the graph fills in over the next 24 hours.</div>`;
+      host.innerHTML = `<div class="metric-empty">No history yet. The server keeps every reading this Pi sends while it is online, so the graph fills in over the next 24 hours.</div>`;
       return;
     }
     const width = host.clientWidth || 600, height = host.clientHeight || 260;
@@ -209,7 +210,7 @@
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
       if (!current || current.id !== id) return;
-      current.samples = body.samples || [];
+      current.samples = body.points || [];
       current.loaded = true;
       render();
     } catch (error) {
@@ -225,7 +226,7 @@
     const root = document.createElement('div');
     root.className = 'metric-modal';
     root.innerHTML = `<div class="metric-modal-card" role="dialog" aria-modal="true" aria-labelledby="metric-modal-title">
-      <div class="metric-modal-head"><div><h2 id="metric-modal-title" class="metric-title"></h2><p>Last ${HOURS} hours · one sample per minute · gaps mean the Pi was offline</p></div>
+      <div class="metric-modal-head"><div><h2 id="metric-modal-title" class="metric-title"></h2><p>Last ${HOURS} hours · every reading the Pi sent (about every 5 seconds) · gaps mean the Pi was offline</p></div>
       <button class="ghost" type="button" data-close>Close</button></div>
       <div class="metric-modal-tabs">${Object.entries(METRICS).map(([key, spec]) => `<button class="ghost" type="button" data-metric="${key}" aria-pressed="false">${spec.short}</button>`).join('')}</div>
       <div class="metric-stats"></div>

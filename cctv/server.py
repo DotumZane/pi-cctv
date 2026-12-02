@@ -739,7 +739,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 hours = 24
             hours = min(24, max(1, hours))
-            self.send_json({"device_id": device_id, "hours": hours, "samples": self.store.metric_history(device_id, hours)})
+            self.send_json({"device_id": device_id, "hours": hours, "fields": ["time", "cpu_temperature_c", "memory_used_percent"],
+                            "points": self.store.metric_points(device_id, hours)})
             return
         if parsed.path.startswith("/api/devices/") and parsed.path.endswith("/diagnostics"):
             if not self.require_auth(): return

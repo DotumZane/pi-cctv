@@ -31,7 +31,8 @@ class Store:
     session_lifetime = timedelta(hours=12)
     log_history_retention = timedelta(days=7)
     metric_history_retention = timedelta(hours=25)
-    metric_sample_interval = timedelta(seconds=60)
+    # Every heartbeat reading is kept; the floor only drops duplicate posts within one second.
+    metric_sample_interval = timedelta(seconds=1)
     def __init__(self, path: str | Path = "data/cctv.db") -> None:
         self.path = str(path)
         if self.path != ":memory:":
@@ -538,7 +539,7 @@ class Store:
         return self.device(device_id)
 
     def _record_metrics(self, device_id: str, received_at: str, metadata: str) -> None:
-        """Keep about one temperature/memory sample per minute for the history graph."""
+        """Keep every temperature/memory reading from heartbeats for the history graph."""
         try:
             metrics = json.loads(metadata or "{}").get("metrics") or {}
         except (json.JSONDecodeError, TypeError, AttributeError):
@@ -582,6 +583,12 @@ class Store:
         ).fetchall()
         return [{"recorded_at": row["recorded_at"], "cpu_temperature_c": row["cpu_temperature_c"],
                  "memory_used_percent": row["memory_used_percent"]} for row in rows]
+
+    def metric_points(self, device_id: str, hours: int = 24) -> list[list[Any]]:
+        """Compact [unix_seconds, temperature, memory] rows; a day of 5-second readings stays small."""
+        return [[int(datetime.fromisoformat(sample["recorded_at"]).timestamp()),
+                 sample["cpu_temperature_c"], sample["memory_used_percent"]]
+                for sample in self.metric_history(device_id, hours)]
 
     @serialized
     def update_settings(self, device_id: str, settings: dict[str, Any]) -> dict[str, Any] | None:
