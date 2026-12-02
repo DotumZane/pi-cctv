@@ -239,7 +239,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "viewer access is limited to live camera views and recordings"}, HTTPStatus.FORBIDDEN)
             return
         if isinstance(self.connection, ssl.SSLSocket) and parsed.path in {
-            "/", "/timeline-enhancements.js", "/settings-enhancements.js", "/automation-settings.js", "/playback-engine.js", "/vendor/hls.light.min.js"
+            "/", "/timeline-enhancements.js", "/settings-enhancements.js", "/automation-settings.js", "/metric-history.js", "/playback-engine.js", "/vendor/hls.light.min.js"
         }:
             self.send_json({"error": "dashboard is available over HTTP"}, HTTPStatus.NOT_FOUND)
             return
@@ -471,7 +471,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(content)
             return
-        if parsed.path in {"/settings-enhancements.js", "/automation-settings.js"}:
+        if parsed.path in {"/settings-enhancements.js", "/automation-settings.js", "/metric-history.js"}:
             content = (ROOT / parsed.path.lstrip("/")).read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript; charset=utf-8")
@@ -726,6 +726,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "device not found"}, HTTPStatus.NOT_FOUND)
                 return
             self.send_json({"commands": self.store.command_history(device_id)})
+            return
+        if parsed.path.startswith("/api/devices/") and parsed.path.endswith("/metrics"):
+            if not self.require_auth():
+                return
+            device_id = unquote(parsed.path[len("/api/devices/"):-len("/metrics")].strip("/"))
+            if not self.store.device(device_id):
+                self.send_json({"error": "device not found"}, HTTPStatus.NOT_FOUND)
+                return
+            try:
+                hours = int(parse_qs(parsed.query).get("hours", ["24"])[0])
+            except ValueError:
+                hours = 24
+            hours = min(24, max(1, hours))
+            self.send_json({"device_id": device_id, "hours": hours, "samples": self.store.metric_history(device_id, hours)})
             return
         if parsed.path.startswith("/api/devices/") and parsed.path.endswith("/diagnostics"):
             if not self.require_auth(): return

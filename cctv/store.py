@@ -30,6 +30,8 @@ class Store:
     stale_after = timedelta(seconds=45)
     session_lifetime = timedelta(hours=12)
     log_history_retention = timedelta(days=7)
+    metric_history_retention = timedelta(hours=25)
+    metric_sample_interval = timedelta(seconds=60)
     def __init__(self, path: str | Path = "data/cctv.db") -> None:
         self.path = str(path)
         if self.path != ":memory:":
@@ -109,6 +111,13 @@ class Store:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS device_metrics (
+                device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                recorded_at TEXT NOT NULL,
+                cpu_temperature_c REAL,
+                memory_used_percent REAL
+            );
+            CREATE INDEX IF NOT EXISTS device_metrics_device_time ON device_metrics(device_id, recorded_at);
             """
         )
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(devices)").fetchall()}
@@ -519,12 +528,60 @@ class Store:
             "UPDATE devices SET status='online', last_seen=?, ip_address=COALESCE(NULLIF(?, ''), ip_address), metadata=? WHERE id=?",
             (received_at, ip_address, metadata, device_id),
         )
+        if existing:
+            self._record_metrics(device_id, received_at, metadata)
         self.db.execute(
             "UPDATE pending_devices SET enrollment_secret_hash=NULL, issued_token=NULL WHERE adopted_device_id=?",
             (device_id,),
         )
         self.db.commit()
         return self.device(device_id)
+
+    def _record_metrics(self, device_id: str, received_at: str, metadata: str) -> None:
+        """Keep about one temperature/memory sample per minute for the history graph."""
+        try:
+            metrics = json.loads(metadata or "{}").get("metrics") or {}
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            return
+        if not isinstance(metrics, dict):
+            return
+
+        def number(value: Any) -> float | None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            return float(value)
+
+        temperature = number(metrics.get("cpu_temperature_c"))
+        memory = number(metrics.get("memory_used_percent"))
+        if temperature is None and memory is None:
+            return
+        received = datetime.fromisoformat(received_at)
+        latest = self.db.execute(
+            "SELECT recorded_at FROM device_metrics WHERE device_id=? ORDER BY recorded_at DESC LIMIT 1", (device_id,)
+        ).fetchone()
+        if latest:
+            try:
+                if received - datetime.fromisoformat(latest["recorded_at"]) < self.metric_sample_interval:
+                    return
+            except ValueError:
+                pass
+        self.db.execute(
+            "INSERT INTO device_metrics(device_id, recorded_at, cpu_temperature_c, memory_used_percent) VALUES(?, ?, ?, ?)",
+            (device_id, received_at, temperature, memory),
+        )
+        cutoff = (received - self.metric_history_retention).isoformat(timespec="seconds")
+        self.db.execute("DELETE FROM device_metrics WHERE device_id=? AND recorded_at<?", (device_id, cutoff))
+
+    @serialized
+    def metric_history(self, device_id: str, hours: int = 24) -> list[dict[str, Any]]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
+        rows = self.db.execute(
+            """SELECT recorded_at, cpu_temperature_c, memory_used_percent FROM device_metrics
+               WHERE device_id=? AND recorded_at>=? ORDER BY recorded_at""",
+            (device_id, cutoff),
+        ).fetchall()
+        return [{"recorded_at": row["recorded_at"], "cpu_temperature_c": row["cpu_temperature_c"],
+                 "memory_used_percent": row["memory_used_percent"]} for row in rows]
 
     @serialized
     def update_settings(self, device_id: str, settings: dict[str, Any]) -> dict[str, Any] | None:
