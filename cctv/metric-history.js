@@ -11,8 +11,8 @@
 
   const style = document.createElement('style');
   style.textContent = `
-.metric-link{all:unset;cursor:pointer;color:inherit;font:inherit;border-bottom:1px dotted var(--muted);border-radius:2px}
-.metric-link:hover{color:var(--accent);border-bottom-color:var(--accent)}
+.metric-link{all:unset;cursor:pointer;color:inherit;font:inherit;border-radius:2px}
+.metric-link:hover{color:var(--accent)}
 .metric-link:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .metric-modal{position:fixed;inset:0;z-index:1000;display:grid;place-items:center;padding:16px;background:#0008}
 .metric-modal-card{width:min(920px,100%);max-height:calc(100vh - 32px);overflow:auto;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);padding:20px 22px;box-sizing:border-box}
