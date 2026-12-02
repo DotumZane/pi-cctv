@@ -218,6 +218,11 @@ class FleetOsUpdateCoordinator:
                     target["details"] = maintenance.get("details", {})
                     self._set_terminal(job, "failed", f"{target['name']} reported a Pi OS update failure")
                     return
+                if state == "running" and target.get("state") != "running":
+                    # Let the dashboard show that the Pi has started installing packages.
+                    target["state"] = "running"
+                    target["running_at"] = _now()
+                    self._save(job)
                 queued_at = target.get("queued_at") or (maintenance or {}).get("updated_at") or _now()
                 try:
                     expired = datetime.now(timezone.utc) - datetime.fromisoformat(queued_at) > timedelta(seconds=self.timeout_seconds)

@@ -594,6 +594,86 @@ const closeWorkspaceAsPage=closeLiveWorkspace;closeLiveWorkspace=function(){if(w
 window.addEventListener('popstate',()=>{if(document.body.classList.contains('workspace-page-open')){workspacePageClosing=true;closeWorkspaceAsPage();hideWorkspacePage();workspacePageClosing=false}});
 </script>
 <script src="/settings-enhancements.js"></script>
+<script>
+/* Fleet update progress: an overall bar plus one chip per Pi showing where it is in the queue. */
+const fleetProgressStyle=document.createElement('style');fleetProgressStyle.textContent=`
+.fleet-progress{flex-basis:100%;display:grid;gap:9px;margin:-2px 0 2px}
+.fleet-progress .update-progress-head{display:flex;justify-content:space-between;gap:10px;font-size:.85rem;color:var(--muted)}
+.fleet-progress .update-progress-head strong{color:var(--text)}
+.fleet-progress .update-progress-track{height:8px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);overflow:hidden}
+.fleet-progress .update-progress-fill{height:100%;width:0;border-radius:999px;background:var(--accent);transition:width .6s ease}
+.fleet-targets{display:flex;flex-wrap:wrap;gap:6px;margin:0;padding:0;list-style:none}
+.fleet-target{display:inline-flex;align-items:center;gap:7px;padding:4px 10px;border:1px solid var(--line);border-radius:999px;font-size:.8rem;background:var(--panel2);max-width:100%}
+.fleet-target b{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fleet-target span{color:var(--muted);white-space:nowrap}
+.fleet-target i{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
+.fleet-target[data-phase=active]{border-color:var(--accent)}
+.fleet-target[data-phase=active] i{background:var(--accent);animation:fleetPulse 1.2s ease-in-out infinite}
+.fleet-target[data-phase=done] i{background:var(--good)}
+.fleet-target[data-phase=skipped]{border-style:dashed}
+.fleet-target[data-phase=skipped] i{background:var(--muted);opacity:.6}
+.fleet-target[data-phase=failed]{border-color:var(--bad)}
+.fleet-target[data-phase=failed] i{background:var(--bad)}
+.fleet-target[data-phase=waiting] i{background:transparent;border:1.5px solid var(--muted);box-sizing:border-box}
+@keyframes fleetPulse{50%{opacity:.35}}
+@media(prefers-reduced-motion:reduce){.fleet-target[data-phase=active] i{animation:none}.fleet-progress .update-progress-fill{transition:none}}
+`;document.head.appendChild(fleetProgressStyle);
+const FLEET_STAGES={
+  agent:{expected:120,labels:{waiting:'Waiting',queueing:'Sending update',queued:'Waiting for Pi to start',running:'Installing and restarting',succeeded:'Updated',skipped:'Skipped',failed:'Failed'}},
+  os:{expected:900,labels:{waiting:'Waiting',queueing:'Sending update',queued:'Waiting for Pi to start',running:'Installing Pi OS packages',succeeded:'Updated',skipped:'Skipped',failed:'Failed'}}
+};
+function fleetTargetPhase(state){return state==='succeeded'?'done':state==='skipped'?'skipped':state==='failed'?'failed':['queueing','queued','running'].includes(state)?'active':'waiting'}
+function fleetTargetFraction(target,kind){
+  const state=target.state;
+  if(['succeeded','skipped','failed'].includes(state))return 1;
+  if(state==='queueing')return .05;
+  if(state==='queued'&&kind==='os')return .12;
+  if(state==='queued'||state==='running'){
+    // Pis report stages, not percentages, so the active Pi creeps forward by elapsed time and never claims to be finished.
+    const since=Date.parse(target.running_at||target.queued_at||'');
+    const elapsed=Number.isFinite(since)?Math.max(0,(Date.now()-since)/1000):0;
+    return .15+.75*Math.min(1,elapsed/FLEET_STAGES[kind].expected);
+  }
+  return 0;
+}
+function fleetProgressMarkup(job,kind){
+  const targets=job?.targets||[];
+  if(!targets.length)return '';
+  const active=['queued','running'].includes(job.state);
+  const problems=targets.filter(target=>['skipped','failed'].includes(target.state));
+  if(!active&&!problems.length&&job.state==='succeeded')return '';
+  const labels=FLEET_STAGES[kind].labels;
+  const finished=targets.filter(target=>['succeeded','skipped','failed'].includes(target.state)).length;
+  const waiting=targets.filter(target=>!target.state||target.state==='waiting').length;
+  const percent=active?Math.min(99,Math.round(targets.reduce((sum,target)=>sum+fleetTargetFraction(target,kind),0)/targets.length*100)):100;
+  const current=active?targets[job.current_index]:null;
+  const chips=targets.map(target=>{const phase=fleetTargetPhase(target.state),label=!active&&(!target.state||target.state==='waiting')?'Not started':labels[target.state]||target.state||'Waiting',note=target.message?` – ${target.message}`:'';return `<li class="fleet-target" data-phase="${phase}" title="${esc(label+note)}"><i aria-hidden="true"></i><b>${esc(target.name||target.device_id)}</b><span>${esc(label)}</span></li>`}).join('');
+  const head=active?`<div class="update-progress-head"><span>${current?`Now: <strong>${esc(current.name||current.device_id)}</strong> · ${esc(labels[current.state]||current.state)}`:'Starting…'}</span><strong>${percent}%</strong></div><div class="update-progress-track" role="progressbar" aria-label="${kind==='os'?'Fleet Pi OS update':'Fleet software update'} progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}"><div class="update-progress-fill" style="width:${percent}%"></div></div>`:'';
+  return `${head}<ul class="fleet-targets" aria-label="Pis in this update">${chips}</ul>`;
+}
+function fleetProgressSummary(job){
+  const targets=job?.targets||[];if(!targets.length||!['queued','running'].includes(job.state))return '';
+  const count=state=>targets.filter(target=>state.includes(target.state||'waiting')).length;
+  const parts=[`${count(['succeeded'])} of ${targets.length} updated`];
+  if(count(['waiting']))parts.push(`${count(['waiting'])} waiting`);
+  if(count(['skipped']))parts.push(`${count(['skipped'])} skipped`);
+  return `${job.state==='queued'?'Queued':'Updating'} · ${parts.join(' · ')}`;
+}
+function ensureFleetProgressHost(id,after){let host=document.getElementById(id);if(!host){const anchor=document.querySelector(after);if(!anchor)return null;host=document.createElement('div');host.id=id;host.className='fleet-progress';host.setAttribute('aria-live','polite');anchor.after(host)}return host}
+function renderFleetProgress(){
+  const agentHost=ensureFleetProgressHost('fleet-agent-progress','#fleet-update-button'),osHost=ensureFleetProgressHost('fleet-os-progress','#fleet-os-update-button');
+  for(const [host,job,kind] of [[agentHost,typeof fleetUpdateJob!=='undefined'?fleetUpdateJob:null,'agent'],[osHost,typeof fleetOsUpdateJob!=='undefined'?fleetOsUpdateJob:null,'os']]){
+    if(!host)continue;const markup=fleetProgressMarkup(job,kind);
+    if(host.dataset.markup!==markup){host.innerHTML=markup;host.dataset.markup=markup}
+    host.hidden=!markup;
+    const summary=document.querySelector(kind==='os'?'#fleet-os-update-summary':'#fleet-update-summary'),text=fleetProgressSummary(job);
+    if(summary&&text)summary.textContent=text;
+  }
+}
+const fleetProgressRenderFleetUpdate=renderFleetUpdate;
+renderFleetUpdate=function(){fleetProgressRenderFleetUpdate();renderFleetProgress()};
+renderFleetProgress();
+</script>
 <script src="/automation-settings.js"></script>
 <script src="/metric-history.js"></script>
 <script src="/timeline-enhancements.js"></script>

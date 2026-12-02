@@ -72,6 +72,31 @@ class FleetOsUpdateTests(unittest.TestCase):
             self.store.devices = original_devices
             coordinator.stop()
 
+    def test_os_update_marks_target_running_once_pi_starts_installing(self):
+        coordinator = FleetOsUpdateCoordinator(self.store, "0.1.4", poll_seconds=0.01, timeout_seconds=5)
+        coordinator._launch = lambda: None
+        coordinator.start()
+        seen = []
+
+        def pi_reports():
+            self.store.set_maintenance_run("cam-1", "os_update", "running", {})
+            time.sleep(0.05)
+            seen.append(coordinator.status()["targets"][0]["state"])
+            self.store.set_maintenance_run("cam-1", "os_update", "succeeded", {})
+
+        timer = threading.Timer(0.03, pi_reports)
+        try:
+            timer.start()
+            coordinator._run_job()
+            timer.join()
+            self.assertEqual(seen, ["running"])
+            result = coordinator.status()
+            self.assertEqual(result["targets"][0]["state"], "succeeded")
+            self.assertTrue(result["targets"][0]["running_at"])
+        finally:
+            timer.cancel()
+            coordinator.stop()
+
     def test_agent_update_worker_queues_and_waits_for_latest_agent_heartbeat(self):
         coordinator = FleetAgentUpdateCoordinator(self.store, "0.1.5", poll_seconds=0.01, timeout_seconds=1)
         queue_command = self.store.queue_command
