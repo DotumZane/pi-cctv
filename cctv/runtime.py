@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .media import CameraMedia, MonitorMedia, idle_monitor_pipeline, quad_pipeline
-from . import apt_cache, time_sync
+from . import apt_cache, diagnostics, time_sync
 
 
 LOCAL_DISCOVERY_PORT = 37981
@@ -252,7 +252,8 @@ def display_detected() -> bool:
 
 def collect_diagnostics(role: str, device_id: str, media_server: str, processes: list | None = None) -> dict:
     """Collect bounded, read-only health details suitable for a dashboard report."""
-    result = {"collected_at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "device_id": device_id,
+    # The verdict goes first so a downloaded report opens with the answer.
+    result = {"summary": {}, "collected_at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "device_id": device_id,
               "hostname": socket.gethostname(), "role": role, "platform": platform.platform(), "agent_version": __agent_version__,
               "metrics": system_metrics(include_camera=role == "camera", include_display=role == "monitor"),
               "displays": connected_displays() if role == "monitor" else []}
@@ -277,10 +278,12 @@ def collect_diagnostics(role: str, device_id: str, media_server: str, processes:
             checks.append({"service":service,"active":p.stdout.strip()=="active","state":p.stdout.strip() or "unknown"})
         except (OSError,subprocess.SubprocessError): checks.append({"service":service,"active":False,"state":"unavailable"})
     result["services"]=checks
-    try:
-        p=subprocess.run(["journalctl","-u","pi-cctv-agent","-n","40","--no-pager","-o","short-iso"],capture_output=True,text=True,timeout=5,check=False)
-        result["recent_logs"]=p.stdout[-12000:].splitlines()
-    except (OSError,subprocess.SubprocessError): result["recent_logs"]=[]
+    result["traffic"] = diagnostics.network_traffic()
+    lines = diagnostics.journal_lines()
+    result["events"] = diagnostics.log_events(lines)
+    # Routine start-up chatter is dropped so the report keeps more real history.
+    result["recent_logs"] = [line for line in lines if not diagnostics.is_noise(line)][-80:]
+    result["summary"] = diagnostics.summarize(result)
     return result
 
 
