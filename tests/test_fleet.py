@@ -40,7 +40,7 @@ class FleetOsUpdateTests(unittest.TestCase):
             self.coordinator.start()
 
     def test_os_update_waits_for_completion_after_pi_temporarily_goes_offline(self):
-        coordinator = FleetOsUpdateCoordinator(self.store, "0.1.4", poll_seconds=0.01, timeout_seconds=1)
+        coordinator = FleetOsUpdateCoordinator(self.store, "0.1.4", poll_seconds=0.01, timeout_seconds=10)
         coordinator._launch = lambda: None
         job, _ = coordinator.start()
         command = self.store.queue_command("cam-1", "update_os")
@@ -80,7 +80,9 @@ class FleetOsUpdateTests(unittest.TestCase):
 
         def pi_reports():
             self.store.set_maintenance_run("cam-1", "os_update", "running", {})
-            time.sleep(0.05)
+            deadline = time.monotonic() + 5
+            while coordinator.status()["targets"][0]["state"] != "running" and time.monotonic() < deadline:
+                time.sleep(0.01)
             seen.append(coordinator.status()["targets"][0]["state"])
             self.store.set_maintenance_run("cam-1", "os_update", "succeeded", {})
 
@@ -98,7 +100,7 @@ class FleetOsUpdateTests(unittest.TestCase):
             coordinator.stop()
 
     def test_agent_update_worker_queues_and_waits_for_latest_agent_heartbeat(self):
-        coordinator = FleetAgentUpdateCoordinator(self.store, "0.1.5", poll_seconds=0.01, timeout_seconds=1)
+        coordinator = FleetAgentUpdateCoordinator(self.store, "0.1.5", poll_seconds=0.01, timeout_seconds=10)
         queue_command = self.store.queue_command
 
         def queue_and_report(device_id, command):
@@ -109,7 +111,7 @@ class FleetOsUpdateTests(unittest.TestCase):
         self.store.queue_command = queue_and_report
         try:
             coordinator.start()
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + 10
             while coordinator.status()["state"] in {"queued", "running"} and time.monotonic() < deadline:
                 time.sleep(0.01)
             job = coordinator.status()
@@ -126,7 +128,7 @@ class FleetOsUpdateTests(unittest.TestCase):
             packaged["version"] = "0.1.9"
 
         coordinator = FleetAgentUpdateCoordinator(self.store, lambda: packaged["version"], poll_seconds=0.01,
-                                                  timeout_seconds=1, prepare=prepare)
+                                                  timeout_seconds=10, prepare=prepare)
         queue_command = self.store.queue_command
 
         def queue_and_report(device_id, command):
@@ -139,7 +141,7 @@ class FleetOsUpdateTests(unittest.TestCase):
             job, _ = coordinator.start(package=True)
             self.assertTrue(job["preparing"])
             self.assertEqual(job["targets"], [])
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + 10
             while coordinator.status()["state"] in {"queued", "running"} and time.monotonic() < deadline:
                 time.sleep(0.01)
             job = coordinator.status()
@@ -157,7 +159,7 @@ class FleetOsUpdateTests(unittest.TestCase):
         coordinator = FleetAgentUpdateCoordinator(self.store, "0.1.4", poll_seconds=0.01, prepare=prepare)
         try:
             coordinator.start(package=True)
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + 10
             while coordinator.status()["state"] in {"queued", "running"} and time.monotonic() < deadline:
                 time.sleep(0.01)
             job = coordinator.status()

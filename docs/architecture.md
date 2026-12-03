@@ -15,11 +15,11 @@ Pi agents -- heartbeat/config --> management API <-- dashboard
 - The recorder reads compressed RTSP streams independently and writes segmented files with retention cleanup. Open segments are fragmented MP4 so a crash loses at most about a second; closed segments are rewritten as ordinary MP4 and indexed into a small keyframe preview track that the dashboard uses for timeline scrubbing.
 - Media does not pass through the management API. One encoded camera stream is fanned out by the camera Pi relay to assigned monitors and one NVR forwarder. Browser viewers use server MediaMTX, not another camera Pi connection.
 
-The current implementation is a V1 prototype. Production rollout still requires Pi hardware tests, network sizing, TLS/reverse-proxy deployment, a stronger identity/enrollment model, and storage failure testing.
+The current implementation runs on real Pi hardware. A larger production rollout still requires network sizing, TLS/reverse-proxy deployment, a stronger identity/enrollment model, and storage failure testing.
 
 ## Baseline system goals
 
-The original project goal is an industrial sawmill CCTV replacement for analog BNC cameras. These are design and validation targets, **not measured capabilities of the current prototype**:
+The original project goal is an industrial sawmill CCTV replacement for analog BNC cameras. These are design and validation targets, **not all of them are measured on the current system yet**:
 
 - Run unattended 24/7 with automatic startup and recovery. Prioritize reliable operator viewing and the lowest practical camera-to-monitor delay: **under 250 ms end to end**, ideally **under 150 ms**, at a smooth **30 FPS**. Measure actual scene-to-display latency under representative load before claiming either target.
 - Design initially for about **26 cameras** and **23 monitor Pis**, while allowing expansion. Camera hardware starts with a **PoE-powered Pi 4 (1 GB), IMX477/HQ camera, and wired Gigabit Ethernet**. Use 1080p/30 as the baseline; test higher resolutions against latency and resource use. Benchmark Pi 4 and Pi 5 monitor decoding separately, especially four simultaneous feeds in a 2×2 layout.
@@ -49,4 +49,4 @@ monitor Pi --saved last assignment-----------> local fallback when server is unr
 - Failure of an area switch or its power affects the Pis attached to that switch. Separate area switches limit the failure to that area; PoE power backup and, where required, redundant switching/backhauls should be considered separately. Direct video cannot survive a broken physical path between camera and monitor.
 - After network or server recovery, camera feeds and management should reconnect automatically and monitors should reconcile with the current server assignment. Recording gaps from a disconnected NVR are expected and should remain visible in playback.
 
-The software path is implemented but hardware resilience and latency remain unverified. Commission on actual Pi and switch hardware, then test direct transport, fan-out capacity, authentication, assignment caching, router power loss, server/relay loss, an area-switch outage, cross-area paths, and restoration without manual intervention. A lost area switch or backhaul cannot be repaired by software.
+The system runs on real camera Pis, monitor Pis and the server, with direct camera-to-monitor video, fleet updates and automatic reconnection working. When commissioning a new site, still test its own network: router power loss, server/relay loss, an area-switch outage, cross-area paths, fan-out capacity, and restoration without manual intervention. A lost area switch or backhaul cannot be repaired by software.
