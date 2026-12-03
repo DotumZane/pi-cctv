@@ -62,6 +62,29 @@ class SplashRecoveryTests(unittest.TestCase):
         self.assertEqual(player.cameras[0]["retry_count"], 0)
         player._restart_source.assert_not_called()
 
+    def test_single_camera_logo_holds_text_and_live_video_without_switching(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.lock = threading.Lock()
+        player.slate_splash = True
+        player.splash_until = 14.0
+        selector, offline = Mock(), Mock()
+        player.cameras = {0: {"last_frame": 13.0, "last_received": None, "selector": selector, "offline": offline,
+                              "showing_live": False, "restarting": False, "heading": "Camera",
+                              "last_slate_text": None}}
+        with patch("cctv.monitor_player.time.monotonic", return_value=13.5):
+            player._show_offline(0)
+            player._show_live(0)
+        offline.set_property.assert_not_called()
+        selector.set_property.assert_not_called()
+        player.cameras[0]["last_frame"] = 14.5
+        with patch("cctv.monitor_player.time.monotonic", return_value=15.0):
+            player._show_live(0)
+        self.assertTrue(player.cameras[0]["showing_live"])
+        player.cameras[0]["showing_live"] = False
+        with patch("cctv.monitor_player.time.monotonic", return_value=15.0):
+            player._show_offline(0)
+        self.assertIn("Camera offline — reconnecting", offline.set_property.call_args.args[1])
+
     def test_stalled_output_restarts_without_splash(self):
         with tempfile.TemporaryDirectory() as directory:
             player = MonitorPlayer.__new__(MonitorPlayer)

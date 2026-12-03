@@ -46,6 +46,12 @@ def _fallback_to_gst_launch(pipeline: str) -> int:
 
 
 class MonitorPlayer:
+    # A single-camera monitor's standby slate is the same RSG logo as the startup
+    # splash, so startup shows that slate with its text held back instead of
+    # switching the display between two sources (which blanks kmssink briefly).
+    slate_splash = False
+    splash_until = 0.0
+
     def __init__(self, pipeline_description: str, control_file: str, reconnect_seconds: int = 5) -> None:
         import gi
 
@@ -114,6 +120,14 @@ class MonitorPlayer:
             # screen until a decoded frame from this camera actually arrives.
             selector.set_property("active-pad", selector.get_static_pad("sink_0"))
             index += 1
+        fallback = self.splash_fallback_file.exists()
+        self.slate_splash = (
+            self.splash_selector is not None and not fallback
+            and len(self.cameras) == 1 and self.pipeline.get_by_name("compositor") is None
+        )
+        if self.slate_splash:
+            self.splash_selector.set_property("active-pad", self.splash_selector.get_static_pad("sink_0"))
+            self.cameras[0]["offline"].set_property("text", "")
         self.rtspsrcs = self._find_elements("rtspsrc")
         for source in self.rtspsrcs:
             source.connect("pad-added", self._on_rtp_pad)
@@ -128,7 +142,7 @@ class MonitorPlayer:
         GLib.timeout_add(200, self._read_control)
         GLib.timeout_add(1000, self._update_overlay)
         GLib.timeout_add(500, self._check_cameras)
-        if self.splash_selector is not None and not self.splash_fallback_file.exists():
+        if self.splash_selector is not None and not fallback and not self.slate_splash:
             GLib.timeout_add(250, self._hide_splash)
 
     def _hide_splash(self) -> bool:
@@ -178,13 +192,21 @@ class MonitorPlayer:
         # An idle callback may run after the stream has already stalled.
         if last_frame is None or time.monotonic() - last_frame > OFFLINE_AFTER_SECONDS:
             return False
+        if self._holding_splash():
+            # The next decoded frame queues another switch once the logo has had its time.
+            return False
         if not camera["showing_live"] and not camera["restarting"]:
             camera["selector"].set_property("active-pad", camera["selector"].get_static_pad("sink_1"))
             camera["showing_live"] = True
             print(f"Camera {camera['heading']} delivering video", flush=True)
         return False
 
+    def _holding_splash(self) -> bool:
+        return self.slate_splash and time.monotonic() < self.splash_until
+
     def _show_offline(self, index: int) -> None:
+        if self._holding_splash():
+            return
         camera = self.cameras[index]
         with self.lock:
             received = camera["last_received"]
