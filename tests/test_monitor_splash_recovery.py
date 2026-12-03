@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from cctv.monitor_player import MonitorPlayer, slate_markup
+from cctv.monitor_player import MonitorPlayer, display_name, slate_markup
 
 
 class SplashRecoveryTests(unittest.TestCase):
@@ -83,6 +83,14 @@ class SplashRecoveryTests(unittest.TestCase):
                       slate_markup("Cam", datetime(2026, 12, 1, 9, 30, tzinfo=timezone.utc), now))
         self.assertIn("2 h 15 min ago", slate_markup("Cam", now - timedelta(hours=2, minutes=15), now))
         self.assertIn("No video received yet", slate_markup("Cam", None, now))
+
+    def test_slate_name_is_tidied_for_display(self):
+        self.assertEqual(display_name("trimmer-outfeed-camera"), "Trimmer Outfeed Camera")
+        self.assertEqual(display_name("edger_infeed--cam2"), "Edger Infeed Cam2")
+        self.assertEqual(display_name("Saw CAM-02 NVR"), "Saw CAM 02 NVR")
+        self.assertEqual(display_name("---"), "---")
+        now = datetime(2026, 12, 3, 12, 9, tzinfo=timezone.utc)
+        self.assertIn(">Trimmer Outfeed Camera</span>", slate_markup("trimmer-outfeed-camera", None, now))
 
     def test_stale_queued_frame_does_not_restore_live_display(self):
         player = MonitorPlayer.__new__(MonitorPlayer)

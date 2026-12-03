@@ -43,6 +43,15 @@ def _elapsed(seconds: float) -> str:
     return f"{days} day{'s' if days != 1 else ''} ago"
 
 
+def display_name(name: str) -> str:
+    """Turn a device-style name into a heading: "trimmer-outfeed-camera" -> "Trimmer Outfeed Camera".
+
+    Words that already contain a capital (CAM2, NVR) are left as typed.
+    """
+    words = name.replace("-", " ").replace("_", " ").split()
+    return " ".join(word if any(c.isupper() for c in word) else word[:1].upper() + word[1:] for word in words) or name
+
+
 def slate_markup(heading: str, received: datetime | None, now: datetime) -> str:
     """Pango markup for a camera's offline slate."""
     if received is None:
@@ -51,7 +60,7 @@ def slate_markup(heading: str, received: datetime | None, now: datetime) -> str:
         when = _clock(received) if received.date() == now.date() else f"{received:%b} {received.day}, {_clock(received)}"
         detail = f"Last video {when} · {_elapsed((now - received).total_seconds())}"
     return (
-        f'<span foreground="{SLATE_NAME_COLOR}" weight="bold" size="large">{html.escape(heading, quote=False)}</span>\n'
+        f'<span foreground="{SLATE_NAME_COLOR}" weight="bold" size="large">{html.escape(display_name(heading), quote=False)}</span>\n'
         f'<span foreground="{SLATE_STATUS_COLOR}" weight="bold">Camera offline — reconnecting</span>\n'
         f'<span foreground="{SLATE_DETAIL_COLOR}" size="small">{html.escape(detail, quote=False)}</span>'
     )
