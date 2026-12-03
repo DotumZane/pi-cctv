@@ -896,6 +896,12 @@ class ApiTests(unittest.TestCase):
         status, result = self.call("GET", "/api/devices/cam-1/maintenance/os-update", token=admin_token)
         self.assertEqual(status, 200)
         self.assertEqual(result["maintenance"]["state"], "running")
+        self.call("POST", "/api/devices/cam-1/maintenance/os-update", {
+            "state": "succeeded", "details": {"reboot_required": True, "reboot_reasons": ["C library", "x" * 200]},
+        }, device_token)
+        details = self.call("GET", "/api/devices/cam-1/maintenance/os-update", token=admin_token)[1]["maintenance"]["details"]
+        self.assertTrue(details["reboot_required"])
+        self.assertEqual(details["reboot_reasons"], ["C library", "x" * 60])
         self.assertEqual(self.call("POST", "/api/devices/cam-1/maintenance/os-update", {
             "state": "unknown", "details": {},
         }, device_token)[0], 400)

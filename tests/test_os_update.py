@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from cctv.os_update import run_update
+from cctv.os_update import reboot_reasons, run_update
 
 
 class OsUpdateTests(unittest.TestCase):
@@ -77,6 +77,30 @@ class OsUpdateTests(unittest.TestCase):
                 self.assertEqual(run_update(state_path), 1)
             self.assertEqual(run.call_count, 3)
             sleep.assert_not_called()
+
+    def test_reboot_needed_after_c_library_and_boot_file_updates(self):
+        output = (
+            "Unpacking libc6:arm64 (2.41-12+rpt1+deb13u5) over (2.41-12+rpt1+deb13u4) ...\n"
+            "Unpacking rsync (3.5.0+ds1-0+deb13u2) over (3.5.0+ds1-0+deb13u1) ...\n"
+            "Setting up libgbm1:arm64 (26.2.7-1~bpo13+0~rpt1) ...\n"
+            "update-initramfs: Generating /boot/initrd.img-6.18.50+rpt-rpi-v8\n"
+        )
+        with patch("cctv.os_update.Path.exists", return_value=False):
+            self.assertEqual(reboot_reasons(output), ["C library", "boot files rebuilt"])
+            self.assertEqual(reboot_reasons("Unpacking linux-image-6.18.65+rpt-rpi-v8 (1) ...\n"
+                                            "Unpacking raspi-firmware (2) ...\n"), ["kernel", "boot firmware"])
+            self.assertEqual(reboot_reasons("Unpacking rsync (1) ...\nUnpacking libc6-dev:arm64 (2) ...\n"), [])
+
+    def test_success_report_carries_reboot_reasons(self):
+        with TemporaryDirectory() as directory:
+            state_path = self.make_state(Path(directory))
+            completed = subprocess.CompletedProcess([], 0, stdout="Unpacking systemd (257) ...\n", stderr="")
+            with patch("cctv.os_update.report") as report, \
+                    patch("cctv.os_update.subprocess.run", return_value=completed), \
+                    patch("cctv.os_update.Path.exists", return_value=False):
+                self.assertEqual(run_update(state_path), 0)
+            self.assertTrue(report.call_args_list[-1].args[3])
+            self.assertEqual(report.call_args_list[-1].args[4], ["systemd"])
 
 if __name__ == "__main__":
     unittest.main()

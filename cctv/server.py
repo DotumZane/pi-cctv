@@ -1511,6 +1511,9 @@ class Handler(BaseHTTPRequestHandler):
                     "output": str(details.get("output", ""))[-12000:],
                     "reboot_required": bool(details.get("reboot_required", False)),
                 }
+                reasons = details.get("reboot_reasons")
+                if isinstance(reasons, list):
+                    safe_details["reboot_reasons"] = [str(reason)[:60] for reason in reasons[:10]]
                 result = self.store.set_maintenance_run(device_id, "os_update", state, safe_details)
                 self.send_json({"ok": True, "maintenance": result})
                 return
