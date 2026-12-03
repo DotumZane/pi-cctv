@@ -56,6 +56,8 @@ class MediaTests(unittest.TestCase):
         self.assertIn("video/x-raw,format=I420,width=1920,height=1080,pixel-aspect-ratio=1/1,framerate=5/1", command)
         self.assertIn("identity name=cctv_live_0", command)
         self.assertIn("Camera offline", command)
+        # GStreamer's parser keeps shell single quotes as text; values use its double quotes.
+        self.assertNotIn("'", command.split("text=", 1)[1].split("font-desc", 1)[0])
         self.assertIn("cam-1", command)
 
     def test_startup_logo_matches_standby_video_format(self):
@@ -133,3 +135,14 @@ class MediaTests(unittest.TestCase):
         self.assertIn("tee name=monitor_out", command)
         self.assertIn('textoverlay name=cctv_stats text="" silent=true', command)
         self.assertIn("monitor_out. ! queue max-size-buffers=2 leaky=downstream ! kmssink", command)
+
+
+class GstStringTests(unittest.TestCase):
+    def test_quotes_values_for_the_gstreamer_parser(self):
+        from cctv.media import gst_string
+        self.assertEqual(gst_string("trimmer-outfeed-camera — Camera offline"), '"trimmer-outfeed-camera — Camera offline"')
+        self.assertEqual(gst_string('say "hi" \\ bye'), '"say \\"hi\\" \\\\ bye"')
+
+
+if __name__ == "__main__":
+    unittest.main()

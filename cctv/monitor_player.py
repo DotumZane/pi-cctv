@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import shlex
 import signal
@@ -16,6 +17,44 @@ from pathlib import Path
 OVERLAY_SECONDS = 60
 OFFLINE_AFTER_SECONDS = 3.0
 RECONNECT_AFTER_SECONDS = 8.0
+
+
+# Offline slate text on the white RSG standby image: the camera name in bold,
+# the status in amber so it reads as a warning, details in a quieter grey.
+SLATE_NAME_COLOR = "#1f2a24"
+SLATE_STATUS_COLOR = "#b45309"
+SLATE_DETAIL_COLOR = "#5b6560"
+
+
+def _clock(moment: datetime) -> str:
+    return f"{moment.hour % 12 or 12}:{moment.minute:02d} {'AM' if moment.hour < 12 else 'PM'}"
+
+
+def _elapsed(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    if minutes < 1:
+        return "just now"
+    if minutes < 60:
+        return f"{minutes} min ago"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours} h {minutes} min ago" if minutes else f"{hours} h ago"
+    days = hours // 24
+    return f"{days} day{'s' if days != 1 else ''} ago"
+
+
+def slate_markup(heading: str, received: datetime | None, now: datetime) -> str:
+    """Pango markup for a camera's offline slate."""
+    if received is None:
+        detail = "No video received yet"
+    else:
+        when = _clock(received) if received.date() == now.date() else f"{received:%b} {received.day}, {_clock(received)}"
+        detail = f"Last video {when} · {_elapsed((now - received).total_seconds())}"
+    return (
+        f'<span foreground="{SLATE_NAME_COLOR}" weight="bold" size="large">{html.escape(heading, quote=False)}</span>\n'
+        f'<span foreground="{SLATE_STATUS_COLOR}" weight="bold">Camera offline — reconnecting</span>\n'
+        f'<span foreground="{SLATE_DETAIL_COLOR}" size="small">{html.escape(detail, quote=False)}</span>'
+    )
 
 
 def _format_rate(bits_per_second: float) -> str:
@@ -105,7 +144,9 @@ class MonitorPlayer:
             source = self.pipeline.get_by_name(f"cctv_source_{index}")
             if live is None or offline is None or source is None:
                 raise RuntimeError(f"monitor camera branch {index} is incomplete")
-            heading = offline.get_property("text").split(" — Camera offline", 1)[0]
+            # strip() also cleans names from pipelines built before values used
+            # GStreamer quoting, which kept a shell quote mark on screen.
+            heading = offline.get_property("text").split(" — Camera offline", 1)[0].strip("'\"")
             self.cameras[index] = {
                 "selector": selector, "offline": offline, "source": source,
                 "heading": heading, "last_frame": None, "last_received": None,
@@ -211,10 +252,9 @@ class MonitorPlayer:
         camera = self.cameras[index]
         with self.lock:
             received = camera["last_received"]
-        last_text = received.strftime("%Y-%m-%d %H:%M:%S %Z") if received else "never"
-        slate_text = f"{camera['heading']}\nCamera offline — reconnecting\nLast received: {last_text}"
+        slate_text = slate_markup(camera["heading"], received, datetime.now().astimezone())
         if camera["last_slate_text"] != slate_text:
-            camera["offline"].set_property("text", slate_text)
+            camera["offline"].set_property("markup", slate_text)
             camera["last_slate_text"] = slate_text
         if camera["showing_live"]:
             camera["selector"].set_property("active-pad", camera["selector"].get_static_pad("sink_0"))

@@ -1,10 +1,11 @@
 import tempfile
+from datetime import datetime, timedelta, timezone
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from cctv.monitor_player import MonitorPlayer
+from cctv.monitor_player import MonitorPlayer, slate_markup
 
 
 class SplashRecoveryTests(unittest.TestCase):
@@ -72,6 +73,17 @@ class SplashRecoveryTests(unittest.TestCase):
         player._on_bus_message(None, message)
         player.GLib.timeout_add.assert_called_once_with(5000, player._rebuild_player)
 
+    def test_offline_slate_reads_plainly_and_escapes_the_name(self):
+        now = datetime(2026, 12, 3, 12, 9, tzinfo=timezone.utc)
+        markup = slate_markup("Saw & <Edger>", now - timedelta(minutes=5), now)
+        self.assertIn(">Saw &amp; &lt;Edger&gt;</span>", markup)
+        self.assertIn("Last video 12:04 PM · 5 min ago", markup)
+        self.assertNotIn("'", markup.split("</span>")[0].rsplit(">", 1)[1])
+        self.assertIn("Last video Dec 1, 9:30 AM · 2 days ago",
+                      slate_markup("Cam", datetime(2026, 12, 1, 9, 30, tzinfo=timezone.utc), now))
+        self.assertIn("2 h 15 min ago", slate_markup("Cam", now - timedelta(hours=2, minutes=15), now))
+        self.assertIn("No video received yet", slate_markup("Cam", None, now))
+
     def test_stale_queued_frame_does_not_restore_live_display(self):
         player = MonitorPlayer.__new__(MonitorPlayer)
         player.lock = threading.Lock()
@@ -128,6 +140,7 @@ class SplashRecoveryTests(unittest.TestCase):
         player.cameras[0]["showing_live"] = False
         with patch("cctv.monitor_player.time.monotonic", return_value=15.0):
             player._show_offline(0)
+        self.assertEqual(offline.set_property.call_args.args[0], "markup")
         self.assertIn("Camera offline — reconnecting", offline.set_property.call_args.args[1])
 
     def test_stalled_output_restarts_without_splash(self):

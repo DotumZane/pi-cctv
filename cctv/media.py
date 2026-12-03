@@ -17,6 +17,15 @@ from urllib.parse import unquote, urlsplit
 MONITOR_JITTER_MS = 50
 
 
+def gst_string(value: str) -> str:
+    """Quote a property value for Gst.parse_launch.
+
+    GStreamer's parser understands double quotes with backslash escapes, not
+    shell single quotes: a shell-quoted name kept its quote marks on screen.
+    """
+    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def _camera_label(stream_url: str) -> str:
     return unquote(urlsplit(stream_url).path.rsplit("/", 1)[-1]) or "Camera"
 
@@ -36,7 +45,7 @@ def _offline_branch(index: int, label: str, width: int, height: int) -> str:
     # when the RTSP source has not connected or has stopped delivering frames.
     # It shows the RSG logo with the camera status underneath, so startup moves
     # from the plain logo to the same logo with "reconnecting" text below it.
-    heading = quote(f"{label} — Camera offline")
+    heading = gst_string(f"{label} — Camera offline")
     return (
         f"filesrc location={quote(SPLASH_IMAGE)} ! pngdec ! videoconvert ! imagefreeze is-live=true ! "
         f"videoscale add-borders=true ! videoconvert ! {STANDBY_CAPS.format(width=width, height=height)} ! "
@@ -147,7 +156,7 @@ class MonitorMedia:
         if self.show_timestamp:
             filters.append('clockoverlay time-format="%Y-%m-%d %H:%M:%S" halignment=left valignment=top')
         if self.show_camera_name and self.camera_name:
-            filters.append(f'textoverlay text="{self.camera_name}" halignment=right valignment=top')
+            filters.append(f'textoverlay text={gst_string(self.camera_name)} halignment=right valignment=top')
         filters.append(
             'textoverlay name=cctv_stats text="" silent=true font-desc="Sans 12" '
             'halignment=left valignment=top xpad=18 ypad=18 shaded-background=true'
@@ -251,7 +260,7 @@ def quad_pipeline(stream_urls: list[str], width: int = 1920, height: int = 1080,
     )
     preview_width, preview_height = _preview_size(width, height)
     camera_overlay = (
-        f'textoverlay text="{camera_name}" halignment=right valignment=top ! '
+        f'textoverlay text={gst_string(camera_name)} halignment=right valignment=top ! '
         if show_camera_name and camera_name else ""
     )
     return (
