@@ -6,12 +6,18 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
 
 DEVICE_STATE_FILE = Path(os.environ.get("CCTV_AGENT_STATE_FILE", "/var/lib/pi-cctv/device.json"))
 COMMAND_TIMEOUT_SECONDS = 1800
+# Package downloads go through the dashboard's cache to the internet, and a
+# brief outage there fails the whole update. Downloading is safe to repeat, so
+# retry it after a pause; installing only starts once everything is on the Pi.
+DOWNLOAD_RETRY_DELAYS = (60, 60)
+DPKG_OPTIONS = ["-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
 
 
 def report(state: dict, status: str, output: str = "", reboot_required: bool = False) -> None:
@@ -42,24 +48,41 @@ def run_update(state_path: Path = DEVICE_STATE_FILE) -> int:
     try:
         report(state, "running")
         environment = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
-        commands = (
-            ["apt-get", "update"],
-            ["apt-get", "-y", "upgrade", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"],
-        )
-        for command in commands:
-            output.append("$ " + " ".join(command))
-            result = subprocess.run(
-                command,
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=COMMAND_TIMEOUT_SECONDS,
-                env=environment,
-            )
-            output.append(result.stdout or "")
-            output.append(result.stderr or "")
-            if result.returncode:
-                raise RuntimeError(f"{command[0]} exited with status {result.returncode}")
+
+        def run(command: list[str], retry: bool) -> None:
+            delays = DOWNLOAD_RETRY_DELAYS if retry else ()
+            for attempt in range(len(delays) + 1):
+                output.append("$ " + " ".join(command))
+                result = subprocess.run(
+                    command,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=COMMAND_TIMEOUT_SECONDS,
+                    env=environment,
+                )
+                if not result.returncode:
+                    output.append(result.stdout or "")
+                    output.append(result.stderr or "")
+                    return
+                if attempt == len(delays):
+                    output.append(result.stdout or "")
+                    output.append(result.stderr or "")
+                    raise RuntimeError(f"{command[0]} exited with status {result.returncode}")
+                # Keep only the end of a failed attempt so the final attempt's
+                # output still fits in the report.
+                output.append((result.stderr or result.stdout or "")[-1500:])
+                output.append(f"Download failed (attempt {attempt + 1} of {len(delays) + 1}); "
+                              f"retrying in {delays[attempt]} s")
+                try:
+                    report(state, "running", "\n".join(output))
+                except Exception:
+                    pass
+                time.sleep(delays[attempt])
+
+        run(["apt-get", "update"], retry=True)
+        run(["apt-get", "-y", "--download-only", "upgrade", *DPKG_OPTIONS], retry=True)
+        run(["apt-get", "-y", "upgrade", *DPKG_OPTIONS], retry=False)
         combined = "\n".join(output)[-12000:]
         reboot_required = Path("/var/run/reboot-required").exists()
         report(state, "succeeded", combined, reboot_required)
