@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
+import random
 import shlex
 import signal
 import subprocess
@@ -16,6 +18,77 @@ from pathlib import Path
 OVERLAY_SECONDS = 60
 OFFLINE_AFTER_SECONDS = 3.0
 RECONNECT_AFTER_SECONDS = 8.0
+
+
+# Offline slate text on the white RSG standby image: the camera name in bold,
+# the status in amber so it reads as a warning, details in a quieter grey.
+SLATE_NAME_COLOR = "#1f2a24"
+SLATE_STATUS_COLOR = "#b45309"
+SLATE_DETAIL_COLOR = "#5b6560"
+# After a long outage the slate turns into a dark screen whose text drifts
+# slowly and bounces off the edges, like an old DVD player, so nothing stays
+# still long enough to leave a ghost on the panel over a weekend. The standby
+# video runs at 5 fps, so the drift is kept slow to look smooth.
+SAVER_AFTER_SECONDS = 600
+SAVER_SPEED = (0.010, 0.014)  # fraction of the picture per second (x, y)
+SAVER_TICK_MS = 200
+SAVER_COLORS = ("#8c948f", "#9a6a2a", "#5f6662")
+SLATE_XPOS, SLATE_YPOS = 0.5, 0.8
+
+
+def _clock(moment: datetime) -> str:
+    return f"{moment.hour % 12 or 12}:{moment.minute:02d} {'AM' if moment.hour < 12 else 'PM'}"
+
+
+def _elapsed(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    if minutes < 1:
+        return "just now"
+    if minutes < 60:
+        return f"{minutes} min ago"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours} h {minutes} min ago" if minutes else f"{hours} h ago"
+    days = hours // 24
+    return f"{days} day{'s' if days != 1 else ''} ago"
+
+
+def display_name(name: str) -> str:
+    """Turn a device-style name into a heading: "trimmer-outfeed-camera" -> "Trimmer Outfeed Camera".
+
+    Words that already contain a capital (CAM2, NVR) are left as typed.
+    """
+    words = name.replace("-", " ").replace("_", " ").split()
+    return " ".join(word if any(c.isupper() for c in word) else word[:1].upper() + word[1:] for word in words) or name
+
+
+def slate_markup(heading: str, received: datetime | None, now: datetime, dark: bool = False) -> str:
+    """Pango markup for a camera's offline slate (dimmer colours on the dark screen)."""
+    name_color, status_color, detail_color = (
+        SAVER_COLORS if dark else (SLATE_NAME_COLOR, SLATE_STATUS_COLOR, SLATE_DETAIL_COLOR)
+    )
+    if received is None:
+        detail = "No video received yet"
+    else:
+        when = _clock(received) if received.date() == now.date() else f"{received:%b} {received.day}, {_clock(received)}"
+        detail = f"Last video {when} · {_elapsed((now - received).total_seconds())}"
+    return (
+        f'<span foreground="{name_color}" weight="bold" size="large">{html.escape(display_name(heading), quote=False)}</span>\n'
+        f'<span foreground="{status_color}" weight="bold">Camera offline — reconnecting</span>\n'
+        f'<span foreground="{detail_color}" size="small">{html.escape(detail, quote=False)}</span>'
+    )
+
+
+def _bounce(position: float, velocity: float, half: float) -> tuple[float, float]:
+    """Keep a text centre inside [half, 1 - half], reversing at the edges."""
+    low, high = half, 1.0 - half
+    if low >= high:
+        return 0.5, velocity
+    if position < low:
+        return low + (low - position), abs(velocity)
+    if position > high:
+        return high - (position - high), -abs(velocity)
+    return position, velocity
 
 
 def _format_rate(bits_per_second: float) -> str:
@@ -105,14 +178,23 @@ class MonitorPlayer:
             source = self.pipeline.get_by_name(f"cctv_source_{index}")
             if live is None or offline is None or source is None:
                 raise RuntimeError(f"monitor camera branch {index} is incomplete")
-            heading = offline.get_property("text").split(" — Camera offline", 1)[0]
+            # strip() also cleans names from pipelines built before values used
+            # GStreamer quoting, which kept a shell quote mark on screen.
+            heading = offline.get_property("text").split(" — Camera offline", 1)[0].strip("'\"")
             self.cameras[index] = {
                 "selector": selector, "offline": offline, "source": source,
                 "heading": heading, "last_frame": None, "last_received": None,
                 "showing_live": False, "restarting": False, "last_retry_at": self.started_at,
                 "last_slate_text": None, "retry_count": 0, "healthy_since": None,
                 "depay": self.pipeline.get_by_name(f"cctv_depay_{index}"), "not_linked_errors": 0,
+                "saver": self.pipeline.get_by_name(f"cctv_saver_{index}"), "saver_on": False,
+                "offline_since": self.started_at, "drift": None,
             }
+            if self.cameras[index]["saver"] is not None:
+                saver = self.cameras[index]["saver"]
+                for name in ("sink_0", "sink_1"):
+                    saver.get_static_pad(name).set_property("always-ok", True)
+                saver.set_property("active-pad", saver.get_static_pad("sink_0"))
             pad = live.get_static_pad("src")
             pad.add_probe(Gst.PadProbeType.BUFFER, self._on_camera_buffer, index)
             for name in ("sink_0", "sink_1"):
@@ -142,6 +224,7 @@ class MonitorPlayer:
         GLib.timeout_add(200, self._read_control)
         GLib.timeout_add(1000, self._update_overlay)
         GLib.timeout_add(500, self._check_cameras)
+        GLib.timeout_add(SAVER_TICK_MS, self._drift_slates)
         if self.splash_selector is not None and not fallback and not self.slate_splash:
             GLib.timeout_add(250, self._hide_splash)
 
@@ -200,6 +283,7 @@ class MonitorPlayer:
             camera["selector"].set_property("active-pad", camera["selector"].get_static_pad("sink_1"))
             camera["showing_live"] = True
             print(f"Camera {camera['heading']} delivering video", flush=True)
+            self._stop_saver(camera)
         return False
 
     def _holding_splash(self) -> bool:
@@ -211,29 +295,107 @@ class MonitorPlayer:
         camera = self.cameras[index]
         with self.lock:
             received = camera["last_received"]
-        last_text = received.strftime("%Y-%m-%d %H:%M:%S %Z") if received else "never"
-        slate_text = f"{camera['heading']}\nCamera offline — reconnecting\nLast received: {last_text}"
-        if camera["last_slate_text"] != slate_text:
-            camera["offline"].set_property("text", slate_text)
-            camera["last_slate_text"] = slate_text
         if camera["showing_live"]:
+            # Switch away from the frozen camera picture first: drawing the
+            # slate text must never be able to stop this.
+            camera["offline_since"] = time.monotonic()
             camera["selector"].set_property("active-pad", camera["selector"].get_static_pad("sink_0"))
             camera["showing_live"] = False
             print(f"Camera {camera['heading']} offline; showing local slate", flush=True)
+        try:
+            if (not camera.get("saver_on") and camera.get("saver") is not None
+                    and time.monotonic() - camera.get("offline_since", self.started_at) >= SAVER_AFTER_SECONDS):
+                self._start_saver(camera)
+            slate_text = slate_markup(camera["heading"], received, datetime.now().astimezone(), bool(camera.get("saver_on")))
+            if camera["last_slate_text"] != slate_text:
+                # textoverlay renders its "text" property as Pango markup;
+                # there is no separate "markup" property on Pi OS GStreamer.
+                camera["offline"].set_property("text", slate_text)
+                camera["last_slate_text"] = slate_text
+        except Exception as error:  # noqa: BLE001 - keep the monitor switching
+            self._log_once(f"slate:{index}", f"Could not draw offline slate for {camera['heading']}: {error}")
 
-    def _check_cameras(self) -> bool:
+    def _start_saver(self, camera: dict) -> None:
+        saver = camera["saver"]
+        saver.set_property("active-pad", saver.get_static_pad("sink_1"))
+        camera["saver_on"] = True
+        # Start near the centre: a random spot could put wide text partly off
+        # screen, and the first bounce would then jump instead of drift.
+        camera["drift"] = [
+            random.uniform(0.45, 0.55), random.uniform(0.45, 0.55),
+            random.choice((-1, 1)) * SAVER_SPEED[0], random.choice((-1, 1)) * SAVER_SPEED[1],
+            time.monotonic(),
+        ]
+        print(f"Camera {camera['heading']} offline for {SAVER_AFTER_SECONDS // 60} min; "
+              "showing dark screen with drifting text", flush=True)
+
+    def _stop_saver(self, camera: dict) -> None:
+        if not camera.get("saver_on"):
+            return
+        camera["saver"].set_property("active-pad", camera["saver"].get_static_pad("sink_0"))
+        camera["offline"].set_property("xpos", SLATE_XPOS)
+        camera["offline"].set_property("ypos", SLATE_YPOS)
+        camera["saver_on"] = False
+        camera["drift"] = None
+        camera["last_slate_text"] = None
+
+    def _text_half_size(self, overlay) -> tuple[float, float]:
+        """Half the text block's size as a fraction of the picture, plus a small margin."""
+        try:
+            structure = overlay.get_static_pad("src").get_current_caps().get_structure(0)
+            width = structure.get_int("width")[1]
+            height = structure.get_int("height")[1]
+            text_width = overlay.get_property("text-width")
+            text_height = overlay.get_property("text-height")
+            if width > 0 and height > 0 and text_width > 0 and text_height > 0:
+                return min(0.5, text_width / width / 2 + 0.02), min(0.5, text_height / height / 2 + 0.02)
+        except Exception:
+            pass
+        return 0.27, 0.13
+
+    def _log_once(self, key: str, message: str) -> None:
+        logged = self.__dict__.setdefault("_logged_errors", {})
+        if logged.get(key) != message:
+            logged[key] = message
+            print(message, flush=True)
+
+    def _drift_slates(self) -> bool:
         now = time.monotonic()
         for index, camera in self.cameras.items():
-            with self.lock:
-                last_frame = camera["last_frame"]
-            if last_frame is None or now - last_frame > OFFLINE_AFTER_SECONDS:
-                camera["healthy_since"] = None
-                self._show_offline(index)
-            elif camera.get("healthy_since") is not None and now - camera["healthy_since"] >= 10:
-                camera["retry_count"] = 0
-            retry_anchor = max(last_frame or 0, camera["last_retry_at"])
-            if not camera["restarting"] and now - retry_anchor > RECONNECT_AFTER_SECONDS:
-                self._restart_source(index)
+            try:
+                drift = camera.get("drift")
+                if not camera.get("saver_on") or drift is None:
+                    continue
+                x, y, vx, vy, last = drift
+                dt = min(now - last, 1.0)
+                half_w, half_h = self._text_half_size(camera["offline"])
+                x, vx = _bounce(x + vx * dt, vx, half_w)
+                y, vy = _bounce(y + vy * dt, vy, half_h)
+                camera["drift"] = [x, y, vx, vy, now]
+                camera["offline"].set_property("xpos", x)
+                camera["offline"].set_property("ypos", y)
+            except Exception as error:  # noqa: BLE001 - a timer that raises is never called again
+                self._log_once(f"drift:{index}", f"Could not move offline slate text: {error}")
+        return True
+
+    def _check_cameras(self) -> bool:
+        # GLib drops a timer whose callback raises, which would leave the
+        # monitor frozen on the last frame. Keep every camera's check isolated.
+        now = time.monotonic()
+        for index, camera in self.cameras.items():
+            try:
+                with self.lock:
+                    last_frame = camera["last_frame"]
+                if last_frame is None or now - last_frame > OFFLINE_AFTER_SECONDS:
+                    camera["healthy_since"] = None
+                    self._show_offline(index)
+                elif camera.get("healthy_since") is not None and now - camera["healthy_since"] >= 10:
+                    camera["retry_count"] = 0
+                retry_anchor = max(last_frame or 0, camera["last_retry_at"])
+                if not camera["restarting"] and now - retry_anchor > RECONNECT_AFTER_SECONDS:
+                    self._restart_source(index)
+            except Exception as error:  # noqa: BLE001
+                self._log_once(f"check:{index}", f"Camera check failed for {camera.get('heading', index)}: {error}")
         return True
 
     def _restart_source(self, index: int) -> None:
