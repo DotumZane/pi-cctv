@@ -33,7 +33,14 @@ else
 fi
 """
 
-APT_CONF = f'Acquire::http::Proxy-Auto-Detect "{DETECT_HELPER}";\n'
+# Send one request at a time. archive.raspberrypi.com resets connections that
+# carry several pipelined requests, and the cache passes a client's pipeline
+# on upstream, so every package not yet cached failed with "503 Connection
+# reset by peer".
+APT_CONF = (
+    f'Acquire::http::Proxy-Auto-Detect "{DETECT_HELPER}";\n'
+    'Acquire::http::Pipeline-Depth "0";\n'
+)
 
 
 def cache_host(server: str) -> str | None:

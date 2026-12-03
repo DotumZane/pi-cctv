@@ -29,7 +29,8 @@ class PackageCacheConfigTests(unittest.TestCase):
         self.assertTrue(self.configure("https://cctv-server.lan:8443"))
         self.assertEqual(self.host_file.read_text(), "cctv-server.lan\n")
         conf = (self.conf_dir / apt_cache.APT_CONF_NAME).read_text()
-        self.assertEqual(conf, f'Acquire::http::Proxy-Auto-Detect "{self.helper}";\n')
+        self.assertEqual(conf, f'Acquire::http::Proxy-Auto-Detect "{self.helper}";\n'
+                               'Acquire::http::Pipeline-Depth "0";\n')
         self.assertEqual(self.helper.stat().st_mode & 0o777, 0o755)
         self.assertIn(str(self.host_file), self.helper.read_text())
 
