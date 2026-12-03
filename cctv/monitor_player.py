@@ -111,6 +111,7 @@ class MonitorPlayer:
                 "heading": heading, "last_frame": None, "last_received": None,
                 "showing_live": False, "restarting": False, "last_retry_at": self.started_at,
                 "last_slate_text": None, "retry_count": 0, "healthy_since": None,
+                "depay": self.pipeline.get_by_name(f"cctv_depay_{index}"), "not_linked_errors": 0,
             }
             pad = live.get_static_pad("src")
             pad.add_probe(Gst.PadProbeType.BUFFER, self._on_camera_buffer, index)
@@ -128,9 +129,8 @@ class MonitorPlayer:
         if self.slate_splash:
             self.splash_selector.set_property("active-pad", self.splash_selector.get_static_pad("sink_0"))
             self.cameras[0]["offline"].set_property("text", "")
-        self.rtspsrcs = self._find_elements("rtspsrc")
-        for source in self.rtspsrcs:
-            source.connect("pad-added", self._on_rtp_pad)
+        for index, camera in self.cameras.items():
+            camera["source"].connect("pad-added", self._on_rtp_pad, index)
         tee = self.pipeline.get_by_name("monitor_out")
         if tee:
             sink_pad = tee.get_static_pad("sink")
@@ -180,6 +180,7 @@ class MonitorPlayer:
                 if camera.get("healthy_since") is None:
                     camera["healthy_since"] = camera["last_frame"]
                 camera["last_received"] = datetime.now().astimezone()
+                camera["not_linked_errors"] = 0
                 should_switch = not camera["showing_live"]
             if should_switch:
                 self.GLib.idle_add(self._show_live, index)
@@ -277,7 +278,7 @@ class MonitorPlayer:
         except (OSError, ValueError, TypeError):
             return ""
 
-    def _on_rtp_pad(self, _source, pad) -> None:
+    def _on_rtp_pad(self, _source, pad, index=None) -> None:
         caps = pad.get_current_caps() or pad.query_caps(None)
         if not caps or caps.get_size() == 0:
             return
@@ -285,6 +286,21 @@ class MonitorPlayer:
         if structure.get_name() != "application/x-rtp" or structure.get_string("media") != "video":
             return
         pad.add_probe(self.Gst.PadProbeType.BUFFER, self._on_rtp_buffer)
+        # gst-launch links an RTSP source's video pad only the first time it
+        # appears. After a camera reboot the reconnected source adds a new pad,
+        # so link it here instead of restarting the player (which blanks the
+        # screen while a new player starts).
+        camera = self.cameras.get(index) if index is not None else None
+        depay = camera.get("depay") if camera else None
+        if depay is None or pad.is_linked():
+            return
+        sink = depay.get_static_pad("sink")
+        if sink is None or sink.is_linked():
+            return
+        if pad.link(sink) == self.Gst.PadLinkReturn.OK:
+            print(f"Camera {camera['heading']} stream reattached", flush=True)
+        else:
+            print(f"Camera {camera['heading']} stream could not be reattached", flush=True)
 
     def _on_rtp_buffer(self, _pad, info):
         buffer = info.get_buffer()
@@ -325,6 +341,13 @@ class MonitorPlayer:
                 for index, camera in self.cameras.items():
                     if element == camera["source"]:
                         if "not-linked" in (debug or ""):
+                            # Normally the new pad is reattached above; retry the
+                            # source a few times before falling back to a rebuild.
+                            if camera.get("depay") is not None and camera.get("not_linked_errors", 0) < 3:
+                                camera["not_linked_errors"] = camera.get("not_linked_errors", 0) + 1
+                                if not camera["restarting"]:
+                                    self._restart_source(index)
+                                return
                             if not self.rebuild_scheduled:
                                 self.rebuild_scheduled = True
                                 print("Camera stream link failed; rebuilding monitor player", flush=True)

@@ -27,6 +27,51 @@ class SplashRecoveryTests(unittest.TestCase):
         self.assertFalse(player._rebuild_player())
         player.loop.quit.assert_called_once()
 
+    def test_reconnected_camera_pad_is_reattached_without_restarting_player(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.Gst = Mock()
+        depay_sink = Mock()
+        depay_sink.is_linked.return_value = False
+        depay = Mock()
+        depay.get_static_pad.return_value = depay_sink
+        player.cameras = {0: {"depay": depay, "heading": "Camera"}}
+        pad = Mock()
+        pad.get_current_caps.return_value.get_size.return_value = 1
+        structure = pad.get_current_caps.return_value.get_structure.return_value
+        structure.get_name.return_value = "application/x-rtp"
+        structure.get_string.return_value = "video"
+        pad.is_linked.return_value = False
+        pad.link.return_value = player.Gst.PadLinkReturn.OK
+        player._on_rtp_pad(None, pad, 0)
+        pad.link.assert_called_once_with(depay_sink)
+
+        # The first pad is linked by the pipeline itself; leave it alone.
+        pad.reset_mock()
+        pad.is_linked.return_value = True
+        player._on_rtp_pad(None, pad, 0)
+        pad.link.assert_not_called()
+
+    def test_not_linked_error_retries_source_before_rebuilding(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.Gst = Mock()
+        player.GLib = Mock()
+        player.loop = Mock()
+        player.reconnect_seconds = 5
+        player.rebuild_scheduled = False
+        player._restart_source = Mock()
+        source = Mock()
+        player.cameras = {0: {"source": source, "restarting": False, "depay": Mock(), "not_linked_errors": 0}}
+        message = Mock()
+        message.type = player.Gst.MessageType.ERROR
+        message.src = source
+        message.parse_error.return_value = ("stream failed", "streaming stopped, reason not-linked (-1)")
+        for _ in range(3):
+            player._on_bus_message(None, message)
+        self.assertEqual(player._restart_source.call_count, 3)
+        player.GLib.timeout_add.assert_not_called()
+        player._on_bus_message(None, message)
+        player.GLib.timeout_add.assert_called_once_with(5000, player._rebuild_player)
+
     def test_stale_queued_frame_does_not_restore_live_display(self):
         player = MonitorPlayer.__new__(MonitorPlayer)
         player.lock = threading.Lock()
