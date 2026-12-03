@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Any
 
 
+# Heartbeat readings kept for each device's 24-hour graphs, in the order the API returns them.
+METRIC_COLUMNS = ("cpu_temperature_c", "memory_used_percent", "disk_used_percent", "network_tx_mbps", "network_rx_mbps")
+
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -130,6 +133,10 @@ class Store:
         assignment_columns = {row[1] for row in self.db.execute("PRAGMA table_info(assignments)").fetchall()}
         if "outputs" not in assignment_columns:
             self.db.execute("ALTER TABLE assignments ADD COLUMN outputs TEXT NOT NULL DEFAULT '[]'")
+        metric_columns = {row[1] for row in self.db.execute("PRAGMA table_info(device_metrics)").fetchall()}
+        for column in METRIC_COLUMNS:
+            if column not in metric_columns:
+                self.db.execute(f"ALTER TABLE device_metrics ADD COLUMN {column} REAL")
         command_columns = {row[1] for row in self.db.execute("PRAGMA table_info(device_commands)").fetchall()}
         if "payload" not in command_columns:
             self.db.execute("ALTER TABLE device_commands ADD COLUMN payload TEXT NOT NULL DEFAULT '{}'")
@@ -539,7 +546,7 @@ class Store:
         return self.device(device_id)
 
     def _record_metrics(self, device_id: str, received_at: str, metadata: str) -> None:
-        """Keep every temperature/memory reading from heartbeats for the history graph."""
+        """Keep every heartbeat reading (temperature, memory, SD card, network) for the history graphs."""
         try:
             metrics = json.loads(metadata or "{}").get("metrics") or {}
         except (json.JSONDecodeError, TypeError, AttributeError):
@@ -552,9 +559,8 @@ class Store:
                 return None
             return float(value)
 
-        temperature = number(metrics.get("cpu_temperature_c"))
-        memory = number(metrics.get("memory_used_percent"))
-        if temperature is None and memory is None:
+        values = [number(metrics.get(column)) for column in METRIC_COLUMNS]
+        if all(value is None for value in values):
             return
         received = datetime.fromisoformat(received_at)
         latest = self.db.execute(
@@ -567,8 +573,9 @@ class Store:
             except ValueError:
                 pass
         self.db.execute(
-            "INSERT INTO device_metrics(device_id, recorded_at, cpu_temperature_c, memory_used_percent) VALUES(?, ?, ?, ?)",
-            (device_id, received_at, temperature, memory),
+            f"INSERT INTO device_metrics(device_id, recorded_at, {', '.join(METRIC_COLUMNS)}) "
+            f"VALUES(?, ?, {', '.join('?' for _ in METRIC_COLUMNS)})",
+            (device_id, received_at, *values),
         )
         cutoff = (received - self.metric_history_retention).isoformat(timespec="seconds")
         self.db.execute("DELETE FROM device_metrics WHERE device_id=? AND recorded_at<?", (device_id, cutoff))
@@ -577,17 +584,16 @@ class Store:
     def metric_history(self, device_id: str, hours: int = 24) -> list[dict[str, Any]]:
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
         rows = self.db.execute(
-            """SELECT recorded_at, cpu_temperature_c, memory_used_percent FROM device_metrics
+            f"""SELECT recorded_at, {', '.join(METRIC_COLUMNS)} FROM device_metrics
                WHERE device_id=? AND recorded_at>=? ORDER BY recorded_at""",
             (device_id, cutoff),
         ).fetchall()
-        return [{"recorded_at": row["recorded_at"], "cpu_temperature_c": row["cpu_temperature_c"],
-                 "memory_used_percent": row["memory_used_percent"]} for row in rows]
+        return [{"recorded_at": row["recorded_at"], **{column: row[column] for column in METRIC_COLUMNS}} for row in rows]
 
     def metric_points(self, device_id: str, hours: int = 24) -> list[list[Any]]:
-        """Compact [unix_seconds, temperature, memory] rows; a day of 5-second readings stays small."""
+        """Compact [unix_seconds, *METRIC_COLUMNS] rows; a day of 5-second readings stays small."""
         return [[int(datetime.fromisoformat(sample["recorded_at"]).timestamp()),
-                 sample["cpu_temperature_c"], sample["memory_used_percent"]]
+                 *(sample[column] for column in METRIC_COLUMNS)]
                 for sample in self.metric_history(device_id, hours)]
 
     @serialized

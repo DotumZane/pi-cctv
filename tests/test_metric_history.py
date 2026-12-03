@@ -11,10 +11,10 @@ from cctv.server import Handler
 from cctv.store import Store
 
 
-def beat(store, device_id, at, temperature=40.0, memory=30.0):
+def beat(store, device_id, at, temperature=40.0, memory=30.0, **extra):
     with mock.patch.object(store_module, "now", return_value=at.isoformat(timespec="seconds")):
         store.heartbeat(device_id, "10.0.0.2", json.dumps({"metrics": {
-            "cpu_temperature_c": temperature, "memory_used_percent": memory}}))
+            "cpu_temperature_c": temperature, "memory_used_percent": memory, **extra}}))
 
 
 class MetricHistoryStoreTests(unittest.TestCase):
@@ -56,6 +56,25 @@ class MetricHistoryStoreTests(unittest.TestCase):
         self.store.heartbeat("cam-1", "10.0.0.2", "{}")
         self.assertEqual(self.store.metric_history("cam-1"), [])
 
+    def test_sd_card_and_network_readings_are_kept(self):
+        beat(self.store, "cam-1", datetime.now(timezone.utc) - timedelta(minutes=2),
+             disk_used_percent=14.3, network_tx_mbps=5.8, network_rx_mbps=0.12)
+        sample = self.store.metric_history("cam-1")[0]
+        self.assertEqual((sample["disk_used_percent"], sample["network_tx_mbps"], sample["network_rx_mbps"]), (14.3, 5.8, 0.12))
+
+    def test_older_metric_table_gains_new_columns(self):
+        import sqlite3, tempfile, os
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "old.db")
+            old = sqlite3.connect(path)
+            old.execute("CREATE TABLE device_metrics (device_id TEXT NOT NULL, recorded_at TEXT NOT NULL, "
+                        "cpu_temperature_c REAL, memory_used_percent REAL)")
+            old.commit(); old.close()
+            store = Store(path)
+            columns = {row[1] for row in store.db.execute("PRAGMA table_info(device_metrics)")}
+            store.close()
+        self.assertTrue({"disk_used_percent", "network_tx_mbps", "network_rx_mbps"} <= columns)
+
     def test_samples_removed_with_device(self):
         beat(self.store, "cam-1", datetime.now(timezone.utc))
         self.store.delete_device("cam-1")
@@ -88,8 +107,9 @@ class MetricHistoryApiTests(unittest.TestCase):
         status, body = self.get("/api/devices/cam-1/metrics?hours=24")
         self.assertEqual(status, 200)
         self.assertEqual(body["hours"], 24)
-        self.assertEqual(body["fields"], ["time", "cpu_temperature_c", "memory_used_percent"])
-        stamp, temperature, memory = body["points"][0]
+        self.assertEqual(body["fields"], ["time", "cpu_temperature_c", "memory_used_percent", "disk_used_percent",
+                                          "network_tx_mbps", "network_rx_mbps"])
+        stamp, temperature, memory, *_rest = body["points"][0]
         self.assertAlmostEqual(stamp, (datetime.now(timezone.utc) - timedelta(minutes=5)).timestamp(), delta=5)
         self.assertEqual((temperature, memory), (51.5, 42.0))
 

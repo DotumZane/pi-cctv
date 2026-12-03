@@ -30,7 +30,7 @@ from . import __agent_version__, __min_server_version__, __version__, pi_bootstr
 from . import automation as automation_module
 from .fleet import FleetAgentUpdateCoordinator, FleetOsUpdateCoordinator, agent_needs_update
 from .recording import RecorderSupervisor, is_fragmented_mp4, mp4_duration, recording_schedule_active
-from .store import Store
+from .store import METRIC_COLUMNS, Store
 from .server_logs import capture_server_output, read_server_logs
 from .preview_track import PREVIEW_ROOT, coarse_sheet, hour_manifest, preview_ready
 
@@ -764,7 +764,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 hours = 24
             hours = min(24, max(1, hours))
-            self.send_json({"device_id": device_id, "hours": hours, "fields": ["time", "cpu_temperature_c", "memory_used_percent"],
+            self.send_json({"device_id": device_id, "hours": hours, "fields": ["time", *METRIC_COLUMNS],
                             "points": self.store.metric_points(device_id, hours)})
             return
         if parsed.path.startswith("/api/devices/") and parsed.path.endswith("/diagnostics"):
