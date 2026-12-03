@@ -25,6 +25,10 @@ SPLASH_IMAGE = "/opt/pi-cctv/assets/rsg-monitor-splash.png"
 # The RSG logo fills the upper-middle of a white image; the reconnect message is
 # centred in the empty white band underneath it, in dark text so it reads on white.
 OFFLINE_TEXT_YPOS = 0.8
+# The startup logo and the standby screen behind it share one video format.
+# kmssink resets the display plane (a black flash) whenever the format, size or
+# frame rate it receives changes, so the hand-over from the logo must not change them.
+STANDBY_CAPS = "video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1,framerate=5/1"
 
 
 def _offline_branch(index: int, label: str, width: int, height: int) -> str:
@@ -35,8 +39,7 @@ def _offline_branch(index: int, label: str, width: int, height: int) -> str:
     heading = quote(f"{label} — Camera offline")
     return (
         f"filesrc location={quote(SPLASH_IMAGE)} ! pngdec ! videoconvert ! imagefreeze is-live=true ! "
-        "videoscale add-borders=true ! videoconvert ! "
-        f"video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1,framerate=5/1 ! "
+        f"videoscale add-borders=true ! videoconvert ! {STANDBY_CAPS.format(width=width, height=height)} ! "
         f"textoverlay name=cctv_offline_{index} text={heading} font-desc=\"Sans 20\" "
         "color=0xff1f2a24 draw-outline=false draw-shadow=false shaded-background=false "
         f"halignment=center valignment=position ypos={OFFLINE_TEXT_YPOS} line-alignment=center ! "
@@ -191,7 +194,7 @@ def _splash_branch(width: int, height: int) -> str:
     splash = quote(SPLASH_IMAGE)
     return (
         f"filesrc location={splash} ! pngdec ! videoconvert ! imagefreeze is-live=true ! "
-        f"videoscale add-borders=true ! video/x-raw,width={width},height={height},framerate=10/1 ! "
+        f"videoscale add-borders=true ! videoconvert ! {STANDBY_CAPS.format(width=width, height=height)} ! "
         "queue max-size-buffers=2 leaky=downstream ! cctv_splash_selector.sink_1"
     )
 
@@ -205,7 +208,7 @@ def idle_monitor_pipeline(preview_id: str = "default", connector_id: str | None 
         f"monitor_out. ! queue max-size-buffers=2 leaky=downstream ! {sink} "
         f"monitor_out. ! {_preview_branch(preview_id, *_preview_size(width, height))} "
         "videotestsrc is-live=true pattern=black ! "
-        f"video/x-raw,width={width},height={height},framerate=10/1 ! "
+        f"{STANDBY_CAPS.format(width=width, height=height)} ! "
         'textoverlay text="No camera assigned" font-desc="Sans 20" '
         'halignment=center valignment=center ! '
         'textoverlay name=cctv_stats text="" silent=true font-desc="Sans 12" '
@@ -256,7 +259,7 @@ def quad_pipeline(stream_urls: list[str], width: int = 1920, height: int = 1080,
         + "monitor_out. ! queue max-size-buffers=2 leaky=downstream ! kmssink sync=false "
         + f"monitor_out. ! {_preview_branch(preview_id, preview_width, preview_height)} "
         + " ".join(branches)
-        + f" compositor name=compositor ignore-inactive-pads=true background=black {positions} ! video/x-raw,width={width},height={height},pixel-aspect-ratio=1/1 ! "
+        + f" compositor name=compositor ignore-inactive-pads=true background=black {positions} ! video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1 ! "
         + camera_overlay
         + 'textoverlay name=cctv_stats text="" silent=true font-desc="Sans 12" '
         + "halignment=left valignment=top xpad=18 ypad=18 shaded-background=true ! cctv_splash_selector.sink_0 "

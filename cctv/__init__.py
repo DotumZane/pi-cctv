@@ -1,4 +1,4 @@
 """Raspberry Pi CCTV V1 application package."""
 
-__version__ = "0.1.287"
-__agent_version__ = "0.1.68"
+__version__ = "0.1.288"
+__agent_version__ = "0.1.69"

@@ -53,10 +53,25 @@ class MediaTests(unittest.TestCase):
         self.assertIn("cctv_splash_selector", command)
         self.assertIn("rsg-monitor-splash.png", command)
         self.assertIn("pngdec", command)
-        self.assertIn("video/x-raw,width=1920,height=1080,framerate=10/1", command)
+        self.assertIn("video/x-raw,format=I420,width=1920,height=1080,pixel-aspect-ratio=1/1,framerate=5/1", command)
         self.assertIn("identity name=cctv_live_0", command)
         self.assertIn("Camera offline", command)
         self.assertIn("cam-1", command)
+
+    def test_startup_logo_matches_standby_video_format(self):
+        # A format change at the logo hand-over makes kmssink blank the screen.
+        from cctv.media import MonitorMedia, idle_monitor_pipeline, quad_pipeline, STANDBY_CAPS
+        single = MonitorMedia("rtsp://server/cam", width=1280, height=720).pipeline()
+        caps = STANDBY_CAPS.format(width=1280, height=720)
+        self.assertIn(f"{caps} ! queue max-size-buffers=2 leaky=downstream ! cctv_splash_selector.sink_1", single)
+        self.assertIn(f"{caps} ! textoverlay name=cctv_offline_0", single)
+        idle = idle_monitor_pipeline(width=1280, height=720)
+        self.assertIn(f"pattern=black ! {caps} !", idle)
+        self.assertIn(f"{caps} ! queue max-size-buffers=2 leaky=downstream ! cctv_splash_selector.sink_1", idle)
+        quad = quad_pipeline(["rtsp://server/a"], 1920, 1080)
+        self.assertIn("compositor name=compositor", quad)
+        self.assertIn("! video/x-raw,format=I420,width=1920,height=1080,pixel-aspect-ratio=1/1 !", quad)
+        self.assertIn(STANDBY_CAPS.format(width=1920, height=1080) + " ! queue", quad)
 
     def test_offline_slate_shows_status_under_rsg_logo(self):
         command = MonitorMedia("rtsp://media:8554/cam-1", width=1280, height=720).pipeline()
@@ -75,7 +90,7 @@ class MediaTests(unittest.TestCase):
         self.assertIn("No camera assigned", command)
         self.assertIn("connector-id=42", command)
         self.assertIn("pi-cctv-monitor-preview-monitor-1", command)
-        self.assertIn("video/x-raw,width=1024,height=768,framerate=10/1", command)
+        self.assertIn("video/x-raw,format=I420,width=1024,height=768,pixel-aspect-ratio=1/1,framerate=5/1", command)
 
     def test_monitor_fits_video_to_detected_display_aspect(self):
         command = MonitorMedia("rtsp://media:8554/cam-1", width=800, height=480).pipeline()
@@ -103,7 +118,7 @@ class MediaTests(unittest.TestCase):
     def test_quad_layout_uses_detected_output_dimensions(self):
         command = quad_pipeline(["rtsp://media:8554/cam-1", "rtsp://media:8554/cam-2"], width=1280, height=720)
         self.assertIn("sink_1::xpos=640 sink_1::ypos=0", command)
-        self.assertIn("video/x-raw,width=1280,height=720,pixel-aspect-ratio=1/1 ! textoverlay name=cctv_stats", command)
+        self.assertIn("video/x-raw,format=I420,width=1280,height=720,pixel-aspect-ratio=1/1 ! textoverlay name=cctv_stats", command)
         self.assertIn("video/x-raw,width=640,height=360,pixel-aspect-ratio=1/1 ! identity name=cctv_live_0", command)
         self.assertIn("sink_3::xpos=640 sink_3::ypos=360", command)
         self.assertEqual(command.count('text="No camera assigned"'), 2)

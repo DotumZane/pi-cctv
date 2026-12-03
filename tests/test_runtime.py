@@ -267,7 +267,7 @@ class RuntimeTests(unittest.TestCase):
         assignment = {"layout": "2x2", "cameras": '["a", "b"]'}
         with patch("cctv.runtime.connected_displays", return_value=[{"width": "1280", "height": "720"}]):
             command = command_for_assignment(assignment, "media")
-        self.assertIn("video/x-raw,width=1280,height=720", command)
+        self.assertIn("video/x-raw,format=I420,width=1280,height=720", command)
         self.assertNotIn("video/x-raw,width=1920,height=1080 !", command)
 
     def test_direct_sources_work_for_single_quad_and_multiple_outputs(self):
