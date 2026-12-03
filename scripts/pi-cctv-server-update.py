@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -26,6 +27,8 @@ STATUS = STATE_DIR / "status.json"
 LOCK = STATE_DIR / "host-maintenance.lock"
 SOFTWARE_DIR = STATE_DIR / "software"
 SOFTWARE_MANIFEST = "pi-cctv.json"
+PACKAGE_WORKTREE = STATE_DIR / "pi-package-worktree"
+ACTIONS = {"update", "check", "package_pis"}
 DEFAULT_BRANCH = "main"
 BRANCH_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
 RELAY_DIR = "mediamtx"
@@ -67,7 +70,7 @@ def consume_request() -> dict | None:
             payload = json.load(stream)
     finally:
         REQUEST.unlink(missing_ok=True)
-    if not isinstance(payload, dict) or payload.get("action") not in {"update", "check"}:
+    if not isinstance(payload, dict) or payload.get("action") not in ACTIONS:
         return {"id": "invalid", "action": "invalid"}
     request_id = payload.get("id", "")
     if not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id):
@@ -162,6 +165,33 @@ def version_at(repo: Path, ref: str, name: str = "__version__") -> str | None:
     return match.group(1) if match else None
 
 
+def version_tuple(value: str | None) -> tuple[int, ...] | None:
+    if not value or not re.fullmatch(r"\d+(?:\.\d+)*", value):
+        return None
+    return tuple(int(part) for part in value.split("."))
+
+
+def bundle_commit(repo: Path, commit: str, destination: Path) -> tuple[int, str]:
+    """Write a bundle whose HEAD is commit, as Pis fetch HEAD from the package."""
+    code, head = run(["git", "rev-parse", "HEAD"], repo, timeout=30)
+    if not code and head == commit:
+        return run(["git", "bundle", "create", str(destination), "HEAD"], repo, timeout=300)
+    # A detached worktree gives the bundle a HEAD at the newer commit without
+    # touching the server's own checkout.
+    run(["git", "worktree", "remove", "--force", str(PACKAGE_WORKTREE)], repo, timeout=60)
+    shutil.rmtree(PACKAGE_WORKTREE, ignore_errors=True)
+    run(["git", "worktree", "prune"], repo, timeout=60)
+    try:
+        code, log = run(["git", "worktree", "add", "--detach", "--no-checkout", str(PACKAGE_WORKTREE), commit], repo, timeout=120)
+        if code:
+            return code, log
+        return run(["git", "bundle", "create", str(destination), "HEAD"], PACKAGE_WORKTREE, timeout=300)
+    finally:
+        run(["git", "worktree", "remove", "--force", str(PACKAGE_WORKTREE)], repo, timeout=60)
+        shutil.rmtree(PACKAGE_WORKTREE, ignore_errors=True)
+        run(["git", "worktree", "prune"], repo, timeout=60)
+
+
 def configured_branch(config: dict) -> str:
     """Return the release branch this server follows; older configs follow main."""
     branch = config.get("branch", DEFAULT_BRANCH)
@@ -177,13 +207,13 @@ def load_repo(config: dict) -> Path:
     return repo
 
 
-def publish_software(repo: Path) -> dict:
-    """Package the server's installed commit so its Pis can update without internet access."""
-    commit_code, commit = run(["git", "rev-parse", "HEAD"], repo, timeout=30)
+def publish_software(repo: Path, ref: str = "HEAD", extra: dict | None = None) -> dict:
+    """Package a commit (the server's installed one by default) so its Pis can update without internet access."""
+    commit_code, commit = run(["git", "rev-parse", f"{ref}^{{commit}}"], repo, timeout=30)
     if commit_code or not re.fullmatch(r"[a-f0-9]{40}", commit):
-        raise RuntimeError("Could not resolve the installed server commit")
-    version = version_at(repo, "HEAD")
-    agent_version = version_at(repo, "HEAD", "__agent_version__")
+        raise RuntimeError("Could not resolve the commit to package for the Pis")
+    version = version_at(repo, commit)
+    agent_version = version_at(repo, commit, "__agent_version__")
     if not version or not agent_version:
         raise RuntimeError("Could not read the installed software version")
     SOFTWARE_DIR.mkdir(mode=0o2770, parents=True, exist_ok=True)
@@ -191,7 +221,7 @@ def publish_software(repo: Path) -> dict:
     temporary = SOFTWARE_DIR / f".{bundle_name}.tmp"
     temporary.unlink(missing_ok=True)
     try:
-        bundle_code, bundle_log = run(["git", "bundle", "create", str(temporary), "HEAD"], repo, timeout=300)
+        bundle_code, bundle_log = bundle_commit(repo, commit, temporary)
         if bundle_code:
             raise RuntimeError(f"Could not package Pi software: {bundle_log[-1000:]}")
         digest = hashlib.sha256()
@@ -210,6 +240,7 @@ def publish_software(repo: Path) -> dict:
         "sha256": digest.hexdigest(),
         "size": size,
         "created_at": now(),
+        **(extra or {}),
     }
     fd, manifest_temporary = tempfile.mkstemp(prefix=".manifest-", dir=SOFTWARE_DIR, text=True)
     try:
@@ -300,6 +331,35 @@ def publish_only() -> int:
     return 0
 
 
+def package_pis(repo: Path, status: dict, before: str, target: str) -> int:
+    """Offer the release branch's Pi software to the Pis while the server keeps running its own version."""
+    set_stage(status, "packaging")
+    status["message"] = "Packaging the newest Pi software; the server software is not changed"
+    write_status(status)
+    server_version = status.get("current_version")
+    agent_version = version_at(repo, target, "__agent_version__")
+    required = version_at(repo, target, "__min_server_version__")
+    if before != target and run(["git", "merge-base", "--is-ancestor", before, target], repo, timeout=30)[0]:
+        raise RuntimeError("The release branch is not a direct upgrade of this server; update the server software")
+    if version_tuple(required) is None or version_tuple(server_version) is None \
+            or version_tuple(server_version) < version_tuple(required):
+        raise RuntimeError(f"Pi agent {agent_version or 'update'} needs server software {required or 'newer'} or later; "
+                           "update the server software first")
+    extra = {"pi_only": True, "server_version": server_version, "min_server_version": required} if before != target else None
+    published = publish_software(repo, target, extra)
+    status.update(
+        state="succeeded",
+        progress=100,
+        stage="Pi software ready",
+        finished_at=now(),
+        pi_software_commit=published["commit"][:12],
+        pi_software_agent_version=published["agent_version"],
+        message=f"Pi agent {published['agent_version']} is ready for this dashboard's Pis; server software unchanged",
+    )
+    write_status(status)
+    return 0
+
+
 def main() -> int:
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     with LOCK.open("w") as lock:
@@ -313,11 +373,11 @@ def main() -> int:
             return 0
         request_id = request["id"]
         status = {"request_id": request_id, "state": "running", "started_at": now(), "log": "", "progress": 0}
-        if request.get("action") not in {"update", "check"}:
+        if request.get("action") not in ACTIONS:
             status.update(state="failed", finished_at=now(), error="Invalid update request")
             write_status(status)
             return 1
-        if request.get("action") == "update":
+        if request.get("action") in {"update", "package_pis"}:
             set_stage(status, "checking")
         write_status(status)
         try:
@@ -331,7 +391,7 @@ def main() -> int:
             branch_code, branch = run(["git", "branch", "--show-current"], repo, timeout=30)
             if branch_code or branch != release:
                 raise RuntimeError(f"Server checkout must be on the {release} branch")
-            if request.get("action") == "update":
+            if request.get("action") in {"update", "package_pis"}:
                 set_stage(status, "downloading")
                 write_status(status)
             fetch_code, fetch_log = run(["git", "fetch", "--prune", "origin", release], repo, timeout=180)
@@ -351,6 +411,8 @@ def main() -> int:
                 status.update(state="idle", checked_at=now(), finished_at=now())
                 write_status(status)
                 return 0
+            if request.get("action") == "package_pis":
+                return package_pis(repo, status, before, target)
             set_stage(status, "applying")
             write_status(status)
             if before != target:

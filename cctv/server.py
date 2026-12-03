@@ -26,9 +26,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib import request as urllib_request
 
-from . import __agent_version__, __version__, pi_bootstrap
+from . import __agent_version__, __min_server_version__, __version__, pi_bootstrap
 from . import automation as automation_module
-from .fleet import FleetAgentUpdateCoordinator, FleetOsUpdateCoordinator
+from .fleet import FleetAgentUpdateCoordinator, FleetOsUpdateCoordinator, agent_needs_update
 from .recording import RecorderSupervisor, is_fragmented_mp4, mp4_duration, recording_schedule_active
 from .store import Store
 from .server_logs import capture_server_output, read_server_logs
@@ -49,6 +49,44 @@ DEFAULT_NVR_SETTINGS = {
 PLAYBACK_CACHE_LOCK = threading.Lock()
 RECORDING_DURATION_LOCK = threading.Lock()
 RECORDING_DURATION_CACHE: OrderedDict[tuple[str, int, int], float | None] = OrderedDict()
+def pi_software_package(host_update_dir: Path | str) -> tuple[dict | None, Path | None, str]:
+    """Return the Pi software package this server offers, its bundle path, or why there is none.
+
+    The package is either the server's own commit, or a newer "Pi only" commit
+    packaged for this exact server version without updating the server itself.
+    """
+    software_dir = Path(host_update_dir) / "software"
+    try:
+        manifest = json.loads((software_dir / "pi-cctv.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return None, None, "this dashboard has not packaged Pi software yet; run a server software update"
+    if not isinstance(manifest, dict):
+        return None, None, "this dashboard's Pi software package is invalid"
+    bundle = manifest.get("bundle")
+    if (not isinstance(bundle, str) or not re.fullmatch(r"pi-cctv-[a-f0-9]{40}\.bundle", bundle)
+            or not re.fullmatch(r"[a-f0-9]{40}", str(manifest.get("commit", "")))
+            or not re.fullmatch(r"[a-f0-9]{64}", str(manifest.get("sha256", "")))):
+        return None, None, "this dashboard's Pi software package is invalid"
+    pi_only = manifest.get("pi_only") is True and manifest.get("server_version") == __version__
+    if manifest.get("version") != __version__ and not pi_only:
+        return None, None, "this dashboard's Pi software package is out of date; run a server software update"
+    path = software_dir / bundle
+    if not path.is_file():
+        return None, None, "this dashboard's Pi software package is missing; run a server software update"
+    public = {key: manifest.get(key) for key in ("commit", "version", "agent_version", "sha256", "size", "created_at")}
+    public["pi_only"] = pi_only
+    return public, path, ""
+
+
+def fleet_agent_version(host_update_dir: Path | str) -> str:
+    """The agent version Pis update to: the server's own, or a newer Pi-only package's."""
+    manifest, _path, _problem = pi_software_package(host_update_dir)
+    packaged = str((manifest or {}).get("agent_version") or "")
+    if manifest and manifest.get("pi_only") and agent_needs_update(__agent_version__, packaged):
+        return packaged
+    return __agent_version__
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "PiCCTV/0.1"
 
@@ -65,26 +103,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def pi_software_manifest(self) -> tuple[dict | None, Path | None, str]:
-        """Return the Pi software package published for this server's own version."""
-        software_dir = Path(getattr(self.server, "host_update_dir", "/host-update")) / "software"  # type: ignore[attr-defined]
-        try:
-            manifest = json.loads((software_dir / "pi-cctv.json").read_text())
-        except (OSError, json.JSONDecodeError):
-            return None, None, "this dashboard has not packaged Pi software yet; run a server software update"
-        if not isinstance(manifest, dict):
-            return None, None, "this dashboard's Pi software package is invalid"
-        bundle = manifest.get("bundle")
-        if (not isinstance(bundle, str) or not re.fullmatch(r"pi-cctv-[a-f0-9]{40}\.bundle", bundle)
-                or not re.fullmatch(r"[a-f0-9]{40}", str(manifest.get("commit", "")))
-                or not re.fullmatch(r"[a-f0-9]{64}", str(manifest.get("sha256", "")))):
-            return None, None, "this dashboard's Pi software package is invalid"
-        if manifest.get("version") != __version__:
-            return None, None, "this dashboard's Pi software package is out of date; run a server software update"
-        path = software_dir / bundle
-        if not path.is_file():
-            return None, None, "this dashboard's Pi software package is missing; run a server software update"
-        public = {key: manifest.get(key) for key in ("commit", "version", "agent_version", "sha256", "size", "created_at")}
-        return public, path, ""
+        """Return the Pi software package published for this server."""
+        return pi_software_package(getattr(self.server, "host_update_dir", "/host-update"))  # type: ignore[attr-defined]
 
     def body(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
@@ -500,7 +520,12 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(content)
             return
         if parsed.path == "/api/health":
-            self.send_json({"ok": True, "version": __version__, "latest_agent_version": __agent_version__, "devices": self.store.health_summary()})
+            self.send_json({
+                "ok": True, "version": __version__,
+                "latest_agent_version": fleet_agent_version(getattr(self.server, "host_update_dir", "/host-update")),  # type: ignore[attr-defined]
+                "server_agent_version": __agent_version__, "min_server_version": __min_server_version__,
+                "devices": self.store.health_summary(),
+            })
             return
         if parsed.path == "/api/fleet/os-update":
             if not self.require_auth():
@@ -1226,12 +1251,17 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.require_auth():
                     return
                 try:
-                    job, started = self.server.fleet_agent_updater.start()  # type: ignore[attr-defined]
+                    payload = self.body()
+                except (ValueError, json.JSONDecodeError):
+                    payload = {}
+                package = isinstance(payload, dict) and payload.get("package") is True
+                try:
+                    job, started = self.server.fleet_agent_updater.start(package=package)  # type: ignore[attr-defined]
                 except ValueError as exc:
                     self.send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
                     return
                 self.store.audit("fleet.agent_update.request", job["id"], self.client_address[0], {
-                    "targets": [target["device_id"] for target in job["targets"]],
+                    "targets": [target["device_id"] for target in job["targets"]], "pi_only_package": package,
                 })
                 self.send_json({"job": job, "started": started}, HTTPStatus.ACCEPTED)
                 return
@@ -2204,8 +2234,12 @@ def main() -> None:
     httpd.server_log_path = Path(args.db).parent / "server.log"  # type: ignore[attr-defined]
     capture_server_output(httpd.server_log_path)  # type: ignore[attr-defined]
     fleet_update_lock = threading.Lock()
-    httpd.fleet_agent_updater = FleetAgentUpdateCoordinator(httpd.store, __agent_version__, execution_lock=fleet_update_lock)  # type: ignore[attr-defined]
-    httpd.fleet_os_updater = FleetOsUpdateCoordinator(httpd.store, __agent_version__, execution_lock=fleet_update_lock)  # type: ignore[attr-defined]
+    host_update_dir = Path(os.getenv("CCTV_HOST_UPDATE_DIR", "/host-update"))
+    httpd.fleet_agent_updater = FleetAgentUpdateCoordinator(  # type: ignore[attr-defined]
+        httpd.store, lambda: fleet_agent_version(host_update_dir), execution_lock=fleet_update_lock,
+        prepare=lambda stop: automation_module.package_pi_software(host_update_dir, stop))
+    httpd.fleet_os_updater = FleetOsUpdateCoordinator(  # type: ignore[attr-defined]
+        httpd.store, lambda: fleet_agent_version(host_update_dir), execution_lock=fleet_update_lock)
     httpd.admin_token = args.admin_token  # type: ignore[attr-defined]
     httpd.read_token = args.read_token  # type: ignore[attr-defined]
     httpd.recordings_dir = args.recordings_dir  # type: ignore[attr-defined]

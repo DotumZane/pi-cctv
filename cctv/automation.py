@@ -338,6 +338,29 @@ def host_request_result(host_update_dir: Path, kind: str, request_id: str) -> di
     return status
 
 
+PI_PACKAGE_TIMEOUT_SECONDS = 15 * 60
+
+
+def package_pi_software(host_update_dir: Path, stop: threading.Event, poll_seconds: float = 2.0,
+                        timeout: float = PI_PACKAGE_TIMEOUT_SECONDS) -> dict[str, Any]:
+    """Ask the host helper to package the release branch's Pi software, without updating the server."""
+    status, payload = queue_host_request(host_update_dir, "server", "package_pis")
+    if status != HTTPStatus.ACCEPTED:
+        raise RuntimeError(payload.get("error", "The Pi software could not be requested"))
+    request_id = payload["request_id"]
+    deadline = time.monotonic() + timeout
+    while not stop.is_set():
+        result = host_request_result(host_update_dir, "server", request_id)
+        if result is not None:
+            if result.get("state") != "succeeded":
+                raise RuntimeError(result.get("error") or "The server could not package the Pi software")
+            return result
+        if time.monotonic() > deadline:
+            raise RuntimeError("The server did not finish packaging the Pi software within 15 minutes")
+        stop.wait(poll_seconds)
+    raise RuntimeError("Stopped before the Pi software was ready")
+
+
 # ------------------------------------------------------------- scheduling
 
 

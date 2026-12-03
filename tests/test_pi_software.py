@@ -52,7 +52,9 @@ class PiSoftwareFromDashboardTests(unittest.TestCase):
 
         self.host_dir = root / "host-update"
         self.host_dir.mkdir()
-        self.software = patch.object(updater, "SOFTWARE_DIR", self.host_dir / "software")
+        self.software = patch.multiple(
+            updater, SOFTWARE_DIR=self.host_dir / "software", STATE_DIR=self.host_dir,
+            STATUS=self.host_dir / "status.json", PACKAGE_WORKTREE=root / "package-worktree")
         self.software.start()
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -121,6 +123,53 @@ class PiSoftwareFromDashboardTests(unittest.TestCase):
         with patch.object(update, "git", return_value=subprocess.CompletedProcess([], 0, "", "")) as pull:
             update.download_software()
         pull.assert_called_once_with("pull", "--ff-only", "origin", "main", timeout=180)
+
+    def newer_pi_release(self, min_server: str) -> str:
+        """Commit a newer Pi release on the server's origin/main without installing it on the server."""
+        git(self.server_repo, "checkout", "-q", "-b", "release")
+        (self.server_repo / "cctv" / "__init__.py").write_text(
+            f'__version__ = "99.0.0"\n__agent_version__ = "99.0.0"\n__min_server_version__ = "{min_server}"\n')
+        git(self.server_repo, "commit", "-q", "-am", "newer pi agent")
+        newer = git(self.server_repo, "rev-parse", "HEAD")
+        git(self.server_repo, "checkout", "-q", "main")
+        git(self.server_repo, "update-ref", "refs/remotes/origin/main", newer)
+        return newer
+
+    def test_pis_update_to_newer_release_while_server_keeps_its_version(self):
+        from cctv.server import fleet_agent_version
+        newer = self.newer_pi_release(__version__)
+        status = {"current_version": __version__}
+        self.assertEqual(updater.package_pis(self.server_repo, status, self.new_commit, newer), 0)
+        self.assertEqual(status["state"], "succeeded")
+        self.assertEqual(status["pi_software_agent_version"], "99.0.0")
+        self.assertEqual(git(self.server_repo, "rev-parse", "HEAD"), self.new_commit)
+        self.assertEqual(git(self.server_repo, "status", "--porcelain"), "")
+        self.assertEqual(git(self.server_repo, "worktree", "list").count("\n"), 0)
+        self.assertEqual(fleet_agent_version(self.host_dir), "99.0.0")
+        git(self.pi_repo, "remote", "set-url", "origin", "https://github.invalid/unreachable.git")
+
+        update.download_software()
+
+        self.assertEqual(git(self.pi_repo, "rev-parse", "HEAD"), newer)
+
+    def test_pi_release_that_needs_newer_server_is_refused(self):
+        from cctv.server import fleet_agent_version
+        newer = self.newer_pi_release("98.0.0")
+        with self.assertRaisesRegex(RuntimeError, "needs server software 98.0.0"):
+            updater.package_pis(self.server_repo, {"current_version": __version__}, self.new_commit, newer)
+        self.assertFalse((self.host_dir / "software" / "pi-cctv.json").exists())
+        self.assertEqual(fleet_agent_version(self.host_dir), __agent_version__)
+
+    def test_pi_only_package_is_dropped_once_the_server_version_changes(self):
+        from cctv.server import fleet_agent_version
+        newer = self.newer_pi_release(__version__)
+        updater.package_pis(self.server_repo, {"current_version": __version__}, self.new_commit, newer)
+        manifest_path = self.host_dir / "software" / "pi-cctv.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["server_version"] = "0.0.1"
+        manifest_path.write_text(json.dumps(manifest))
+        self.assertEqual(fleet_agent_version(self.host_dir), __agent_version__)
+        self.assertIsNone(update.download_server_software(json.loads(self.device_state.read_text())["server"]))
 
     def test_dashboard_without_package_reports_not_found(self):
         self.assertIsNone(update.download_server_software(json.loads(self.device_state.read_text())["server"]))

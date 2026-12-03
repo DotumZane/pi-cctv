@@ -119,6 +119,59 @@ class FleetOsUpdateTests(unittest.TestCase):
         finally:
             coordinator.stop()
 
+    def test_pi_only_update_prepares_software_then_targets_the_packaged_agent(self):
+        packaged = {"version": "0.1.4"}
+
+        def prepare(stop):
+            packaged["version"] = "0.1.9"
+
+        coordinator = FleetAgentUpdateCoordinator(self.store, lambda: packaged["version"], poll_seconds=0.01,
+                                                  timeout_seconds=1, prepare=prepare)
+        queue_command = self.store.queue_command
+
+        def queue_and_report(device_id, command):
+            queued = queue_command(device_id, command)
+            self.store.heartbeat(device_id, "192.0.2.1", json.dumps({"agent_version": "0.1.9"}))
+            return queued
+
+        self.store.queue_command = queue_and_report
+        try:
+            job, _ = coordinator.start(package=True)
+            self.assertTrue(job["preparing"])
+            self.assertEqual(job["targets"], [])
+            deadline = time.monotonic() + 2
+            while coordinator.status()["state"] in {"queued", "running"} and time.monotonic() < deadline:
+                time.sleep(0.01)
+            job = coordinator.status()
+            self.assertEqual(job["state"], "succeeded")
+            self.assertEqual(job["target_agent_version"], "0.1.9")
+            self.assertFalse(job["preparing"])
+            self.assertEqual([target["device_id"] for target in job["targets"]], ["cam-1"])
+        finally:
+            coordinator.stop()
+
+    def test_pi_only_update_stops_when_software_cannot_be_prepared(self):
+        def prepare(stop):
+            raise RuntimeError("Pi agent 0.2.0 needs server software 0.2.0 or later")
+
+        coordinator = FleetAgentUpdateCoordinator(self.store, "0.1.4", poll_seconds=0.01, prepare=prepare)
+        try:
+            coordinator.start(package=True)
+            deadline = time.monotonic() + 2
+            while coordinator.status()["state"] in {"queued", "running"} and time.monotonic() < deadline:
+                time.sleep(0.01)
+            job = coordinator.status()
+            self.assertEqual(job["state"], "failed")
+            self.assertIn("needs server software 0.2.0", job["error"])
+            self.assertEqual(self.store.command_history("cam-1", 5), [])
+        finally:
+            coordinator.stop()
+
+    def test_os_update_includes_pis_newer_than_the_server_agent(self):
+        self.store.heartbeat("cam-1", "192.0.2.1", json.dumps({"agent_version": "0.1.9"}))
+        job, _ = self.coordinator.start()
+        self.assertEqual([target["device_id"] for target in job["targets"]], ["cam-1"])
+
     def test_fleet_agent_update_excludes_newer_agent(self):
         self.store.pending_register("cam-new", "New camera", "192.0.2.3", {"agent_version": "0.1.62"})
         self.store.adopt_pending("cam-new", "camera", "New camera", "")

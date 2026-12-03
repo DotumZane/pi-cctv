@@ -6,6 +6,7 @@ import json
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
+from typing import Callable, Union
 
 from .store import Store
 
@@ -29,6 +30,14 @@ def agent_needs_update(version: str, target: str) -> bool:
     return current + (0,) * (size - len(current)) < required + (0,) * (size - len(required))
 
 
+AgentVersion = Union[str, Callable[[], str]]
+
+
+def _resolve(version: AgentVersion) -> str:
+    """The server's agent target may change at runtime when a Pi-only package is published."""
+    return version() if callable(version) else version
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -36,7 +45,7 @@ def _now() -> str:
 class FleetOsUpdateCoordinator:
     """Run one Pi OS update at a time, independently of a browser session."""
 
-    def __init__(self, store: Store, agent_version: str, poll_seconds: float = 5.0, timeout_seconds: int = 1800,
+    def __init__(self, store: Store, agent_version: AgentVersion, poll_seconds: float = 5.0, timeout_seconds: int = 1800,
                  execution_lock: threading.Lock | None = None) -> None:
         self.store = store
         self.agent_version = agent_version
@@ -58,6 +67,7 @@ class FleetOsUpdateCoordinator:
             current = self.status()
             if current and current.get("state") in {"queued", "running"}:
                 return current, False
+            target_version = _resolve(self.agent_version)
             targets = []
             for device in self.store.devices():
                 if device.get("status") != "online":
@@ -66,7 +76,7 @@ class FleetOsUpdateCoordinator:
                     metadata = json.loads(device.get("metadata", "{}"))
                 except (TypeError, ValueError):
                     metadata = {}
-                if metadata.get("agent_version") != self.agent_version:
+                if agent_needs_update(metadata.get("agent_version", ""), target_version):
                     continue
                 previous = self.store.maintenance_run(device["id"], "os_update")
                 if previous and previous.get("state") in {"queued", "running"}:
@@ -78,7 +88,7 @@ class FleetOsUpdateCoordinator:
             job = {
                 "id": uuid.uuid4().hex,
                 "state": "queued",
-                "target_agent_version": self.agent_version,
+                "target_agent_version": target_version,
                 "requested_at": timestamp,
                 "started_at": None,
                 "finished_at": None,
@@ -168,7 +178,8 @@ class FleetOsUpdateCoordinator:
                 metadata = json.loads(device.get("metadata", "{}"))
             except (TypeError, ValueError):
                 metadata = {}
-            if target["device_id"] in online_ids and metadata.get("agent_version") != self.agent_version and not update_in_progress:
+            required = job.get("target_agent_version") or _resolve(self.agent_version)
+            if target["device_id"] in online_ids and agent_needs_update(metadata.get("agent_version", ""), required) and not update_in_progress:
                 target["state"] = "skipped"
                 target["message"] = "CCTV agent version changed; update the agent first"
                 job["current_index"] += 1
@@ -240,10 +251,14 @@ class FleetOsUpdateCoordinator:
 class FleetAgentUpdateCoordinator:
     """Update outdated Pis one by one and persist progress outside the browser."""
 
-    def __init__(self, store: Store, agent_version: str, poll_seconds: float = 3.0, timeout_seconds: int = 180,
-                 execution_lock: threading.Lock | None = None) -> None:
+    def __init__(self, store: Store, agent_version: AgentVersion, poll_seconds: float = 3.0, timeout_seconds: int = 180,
+                 execution_lock: threading.Lock | None = None,
+                 prepare: Callable[[threading.Event], object] | None = None) -> None:
         self.store = store
         self.agent_version = agent_version
+        # Packages the release branch's newer Pi software on the server host
+        # without updating the server; the job then targets that agent version.
+        self.prepare = prepare
         self.poll_seconds = poll_seconds
         self.timeout_seconds = timeout_seconds
         self.execution_lock = execution_lock or threading.Lock()
@@ -257,32 +272,40 @@ class FleetAgentUpdateCoordinator:
     def status(self) -> dict | None:
         return self.store.system_setting(FLEET_AGENT_UPDATE_KEY)
 
-    def start(self) -> tuple[dict, bool]:
+    def _select_targets(self, target_version: str) -> list[dict]:
+        targets = []
+        for device in self.store.devices():
+            if device.get("status") != "online":
+                continue
+            try:
+                version = json.loads(device.get("metadata", "{}")).get("agent_version", "")
+            except (TypeError, ValueError):
+                version = ""
+            if agent_needs_update(version, target_version):
+                pending_update = any(
+                    command.get("command") == "update" and not command.get("consumed_at")
+                    for command in self.store.command_history(device["id"], 100)
+                )
+                if not pending_update:
+                    targets.append({"device_id": device["id"], "name": device["name"], "state": "waiting"})
+        return targets
+
+    def start(self, package: bool = False) -> tuple[dict, bool]:
         with self._lock:
             current = self.status()
             if current and current.get("state") in {"queued", "running"}:
                 return current, False
-            targets = []
-            for device in self.store.devices():
-                if device.get("status") != "online":
-                    continue
-                try:
-                    version = json.loads(device.get("metadata", "{}")).get("agent_version", "")
-                except (TypeError, ValueError):
-                    version = ""
-                if agent_needs_update(version, self.agent_version):
-                    pending_update = any(
-                        command.get("command") == "update" and not command.get("consumed_at")
-                        for command in self.store.command_history(device["id"], 100)
-                    )
-                    if not pending_update:
-                        targets.append({"device_id": device["id"], "name": device["name"], "state": "waiting"})
-            if not targets:
+            if package and self.prepare is None:
+                raise ValueError("This server cannot package Pi software on its own")
+            target_version = _resolve(self.agent_version)
+            targets = [] if package else self._select_targets(target_version)
+            if not package and not targets:
                 raise ValueError("No online Pis need a CCTV software update")
             job = {
                 "id": uuid.uuid4().hex,
                 "state": "queued",
-                "target_agent_version": self.agent_version,
+                "target_agent_version": None if package else target_version,
+                "preparing": package,
                 "requested_at": _now(),
                 "started_at": None,
                 "finished_at": None,
@@ -332,6 +355,20 @@ class FleetAgentUpdateCoordinator:
         job["state"] = "running"
         job["started_at"] = job.get("started_at") or _now()
         self._save(job)
+        if job.get("preparing"):
+            try:
+                self.prepare(self._stop)  # type: ignore[misc]
+            except Exception as exc:
+                job["preparing"] = False
+                self._terminal(job, "failed", f"Could not prepare the Pi software: {exc}")
+                return
+            if self._stop.is_set():
+                return
+            job["preparing"] = False
+            job["target_agent_version"] = _resolve(self.agent_version)
+            job["targets"] = self._select_targets(job["target_agent_version"])
+            self._save(job)
+        target_version = job.get("target_agent_version") or _resolve(self.agent_version)
         while not self._stop.is_set():
             index = int(job.get("current_index", 0))
             targets = job.get("targets", [])
@@ -351,7 +388,7 @@ class FleetAgentUpdateCoordinator:
                 version = json.loads(device.get("metadata", "{}")).get("agent_version", "")
             except (TypeError, ValueError):
                 version = ""
-            if online and not agent_needs_update(version, self.agent_version):
+            if online and not agent_needs_update(version, target_version):
                 target["state"] = "succeeded"
                 target["updated_at"] = device.get("last_seen")
                 job["completed"] = int(job.get("completed", 0)) + 1
@@ -387,7 +424,7 @@ class FleetAgentUpdateCoordinator:
                         version = json.loads(current.get("metadata", "{}")).get("agent_version", "")
                     except (TypeError, ValueError):
                         version = ""
-                    if not agent_needs_update(version, self.agent_version):
+                    if not agent_needs_update(version, target_version):
                         target["state"] = "succeeded"
                         target["updated_at"] = current.get("last_seen")
                         job["completed"] = int(job.get("completed", 0)) + 1
@@ -402,8 +439,8 @@ class FleetAgentUpdateCoordinator:
                     expired = False
                 if expired:
                     target["state"] = "failed"
-                    target["message"] = f"Pi did not report agent {self.agent_version} within 3 minutes"
-                    self._terminal(job, "failed", f"{target['name']} did not return on agent {self.agent_version} within 3 minutes")
+                    target["message"] = f"Pi did not report agent {target_version} within 3 minutes"
+                    self._terminal(job, "failed", f"{target['name']} did not return on agent {target_version} within 3 minutes")
                     return
                 self._save(job)
                 if self._stop.wait(self.poll_seconds):
