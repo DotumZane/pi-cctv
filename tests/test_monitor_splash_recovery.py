@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from cctv.monitor_player import MonitorPlayer, display_name, slate_markup
+from cctv.monitor_player import MonitorPlayer, _bounce, display_name, slate_markup
 
 
 class SplashRecoveryTests(unittest.TestCase):
@@ -91,6 +91,63 @@ class SplashRecoveryTests(unittest.TestCase):
         self.assertEqual(display_name("---"), "---")
         now = datetime(2026, 12, 3, 12, 9, tzinfo=timezone.utc)
         self.assertIn(">Trimmer Outfeed Camera</span>", slate_markup("trimmer-outfeed-camera", None, now))
+
+    def _saver_player(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.lock = threading.Lock()
+        player.slate_splash = False
+        player.started_at = 0.0
+        saver, offline, selector = Mock(), Mock(), Mock()
+        offline.get_property.side_effect = TypeError("no such property")
+        player.cameras = {0: {"last_frame": None, "last_received": None, "selector": selector, "offline": offline,
+                              "showing_live": False, "restarting": False, "heading": "trimmer-outfeed-camera",
+                              "last_slate_text": None, "saver": saver, "saver_on": False,
+                              "offline_since": 0.0, "drift": None}}
+        return player, saver, offline, selector
+
+    def test_long_outage_switches_to_dark_drifting_screen_then_back(self):
+        player, saver, offline, selector = self._saver_player()
+        with patch("cctv.monitor_player.time.monotonic", return_value=599.0):
+            player._show_offline(0)
+        saver.set_property.assert_not_called()
+        self.assertIn("#1f2a24", offline.set_property.call_args.args[1])
+        with patch("cctv.monitor_player.time.monotonic", return_value=600.0):
+            player._show_offline(0)
+        saver.set_property.assert_called_with("active-pad", saver.get_static_pad.return_value)
+        saver.get_static_pad.assert_called_with("sink_1")
+        self.assertIn("#8c948f", offline.set_property.call_args.args[1])
+        x, y = player.cameras[0]["drift"][:2]
+        with patch("cctv.monitor_player.time.monotonic", return_value=601.0):
+            self.assertTrue(player._drift_slates())
+        moved = {call.args[0]: call.args[1] for call in offline.set_property.call_args_list[-2:]}
+        self.assertAlmostEqual(abs(moved["xpos"] - x), 0.010, places=6)
+        self.assertAlmostEqual(abs(moved["ypos"] - y), 0.014, places=6)
+
+        player.cameras[0]["last_frame"] = 700.0
+        with patch("cctv.monitor_player.time.monotonic", return_value=700.5):
+            player._show_live(0)
+        saver.get_static_pad.assert_called_with("sink_0")
+        offline.set_property.assert_any_call("xpos", 0.5)
+        offline.set_property.assert_any_call("ypos", 0.8)
+        self.assertFalse(player.cameras[0]["saver_on"])
+
+    def test_outage_timer_restarts_when_live_video_drops(self):
+        player, saver, _, _ = self._saver_player()
+        player.cameras[0]["showing_live"] = True
+        with patch("cctv.monitor_player.time.monotonic", return_value=5000.0):
+            player._show_offline(0)
+        self.assertEqual(player.cameras[0]["offline_since"], 5000.0)
+        saver.set_property.assert_not_called()
+
+    def test_drifting_text_bounces_off_edges(self):
+        self.assertEqual(_bounce(0.5, 0.01, 0.2), (0.5, 0.01))
+        position, velocity = _bounce(0.85, 0.01, 0.2)
+        self.assertAlmostEqual(position, 0.75)
+        self.assertLess(velocity, 0)
+        position, velocity = _bounce(0.15, -0.01, 0.2)
+        self.assertAlmostEqual(position, 0.25)
+        self.assertGreater(velocity, 0)
+        self.assertEqual(_bounce(0.3, 0.01, 0.6), (0.5, 0.01))
 
     def test_stale_queued_frame_does_not_restore_live_display(self):
         player = MonitorPlayer.__new__(MonitorPlayer)

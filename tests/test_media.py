@@ -66,7 +66,8 @@ class MediaTests(unittest.TestCase):
         single = MonitorMedia("rtsp://server/cam", width=1280, height=720).pipeline()
         caps = STANDBY_CAPS.format(width=1280, height=720)
         self.assertIn(f"{caps} ! queue max-size-buffers=2 leaky=downstream ! cctv_splash_selector.sink_1", single)
-        self.assertIn(f"{caps} ! textoverlay name=cctv_offline_0", single)
+        self.assertIn(f"{caps} ! cctv_saver_0.sink_0", single)
+        self.assertIn(f"pattern=black ! {caps} ! cctv_saver_0.sink_1", single)
         idle = idle_monitor_pipeline(width=1280, height=720)
         self.assertIn(f"pattern=black ! {caps} !", idle)
         self.assertIn(f"{caps} ! queue max-size-buffers=2 leaky=downstream ! cctv_splash_selector.sink_1", idle)
@@ -77,15 +78,16 @@ class MediaTests(unittest.TestCase):
 
     def test_offline_slate_shows_status_under_rsg_logo(self):
         command = MonitorMedia("rtsp://media:8554/cam-1", width=1280, height=720).pipeline()
-        slate = command[command.index("filesrc"):command.index("cctv_selector_0.sink_0")]
+        slate = command[command.index("input-selector name=cctv_saver_0"):command.index("cctv_saver_0.sink_1")]
         self.assertIn("rsg-monitor-splash.png ! pngdec", slate)
-        self.assertIn("video/x-raw,format=I420,width=1280,height=720", slate)
+        self.assertIn("video/x-raw,format=I420,width=1280,height=720,pixel-aspect-ratio=1/1,framerate=5/1 ! cctv_saver_0.sink_0", slate)
         self.assertIn("textoverlay name=cctv_offline_0", slate)
-        self.assertIn("valignment=position ypos=0.8", slate)
+        self.assertIn("halignment=position valignment=position xpos=0.5 ypos=0.8", slate)
         self.assertIn("draw-outline=false", slate)
-        self.assertNotIn("videotestsrc", slate)
+        self.assertIn("! cctv_selector_0.sink_0", slate)
         quad = quad_pipeline(["rtsp://media:8554/cam-1"])
-        self.assertIn("width=960,height=540,pixel-aspect-ratio=1/1,framerate=5/1 ! textoverlay name=cctv_offline_0", quad)
+        self.assertIn("width=960,height=540,pixel-aspect-ratio=1/1,framerate=5/1 ! cctv_saver_0.sink_0", quad)
+        self.assertIn("pattern=black ! video/x-raw,format=I420,width=960,height=540,pixel-aspect-ratio=1/1,framerate=5/1 ! cctv_saver_0.sink_1", quad)
 
     def test_idle_monitor_has_neutral_slate_and_preview(self):
         command = idle_monitor_pipeline(preview_id="monitor-1", connector_id="42", width=1024, height=768)

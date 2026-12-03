@@ -45,15 +45,21 @@ def _offline_branch(index: int, label: str, width: int, height: int) -> str:
     # when the RTSP source has not connected or has stopped delivering frames.
     # It shows the RSG logo with the camera status underneath, so startup moves
     # from the plain logo to the same logo with "reconnecting" text below it.
+    # After a long outage the player switches cctv_saver_N to a black frame and
+    # drifts the text, so a weekend offline cannot leave a ghost on the panel.
+    # Both inputs share STANDBY_CAPS, so that switch never resets the display.
     heading = gst_string(f"{label} — Camera offline")
+    caps = STANDBY_CAPS.format(width=width, height=height)
     return (
-        f"filesrc location={quote(SPLASH_IMAGE)} ! pngdec ! videoconvert ! imagefreeze is-live=true ! "
-        f"videoscale add-borders=true ! videoconvert ! {STANDBY_CAPS.format(width=width, height=height)} ! "
+        f"input-selector name=cctv_saver_{index} sync-streams=false ! "
         f"textoverlay name=cctv_offline_{index} text={heading} font-desc=\"Sans 20\" "
         "color=0xff1f2a24 draw-outline=false draw-shadow=false shaded-background=false "
-        f"halignment=center valignment=position ypos={OFFLINE_TEXT_YPOS} line-alignment=center ! "
+        f"halignment=position valignment=position xpos=0.5 ypos={OFFLINE_TEXT_YPOS} line-alignment=center ! "
         "queue max-size-buffers=2 leaky=downstream ! "
-        f"cctv_selector_{index}.sink_0"
+        f"cctv_selector_{index}.sink_0 "
+        f"filesrc location={quote(SPLASH_IMAGE)} ! pngdec ! videoconvert ! imagefreeze is-live=true ! "
+        f"videoscale add-borders=true ! videoconvert ! {caps} ! cctv_saver_{index}.sink_0 "
+        f"videotestsrc is-live=true pattern=black ! {caps} ! cctv_saver_{index}.sink_1"
     )
 
 

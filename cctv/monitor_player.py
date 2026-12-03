@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import random
 import shlex
 import signal
 import subprocess
@@ -24,6 +25,15 @@ RECONNECT_AFTER_SECONDS = 8.0
 SLATE_NAME_COLOR = "#1f2a24"
 SLATE_STATUS_COLOR = "#b45309"
 SLATE_DETAIL_COLOR = "#5b6560"
+# After a long outage the slate turns into a dark screen whose text drifts
+# slowly and bounces off the edges, like an old DVD player, so nothing stays
+# still long enough to leave a ghost on the panel over a weekend. The standby
+# video runs at 5 fps, so the drift is kept slow to look smooth.
+SAVER_AFTER_SECONDS = 600
+SAVER_SPEED = (0.010, 0.014)  # fraction of the picture per second (x, y)
+SAVER_TICK_MS = 200
+SAVER_COLORS = ("#8c948f", "#9a6a2a", "#5f6662")
+SLATE_XPOS, SLATE_YPOS = 0.5, 0.8
 
 
 def _clock(moment: datetime) -> str:
@@ -52,18 +62,33 @@ def display_name(name: str) -> str:
     return " ".join(word if any(c.isupper() for c in word) else word[:1].upper() + word[1:] for word in words) or name
 
 
-def slate_markup(heading: str, received: datetime | None, now: datetime) -> str:
-    """Pango markup for a camera's offline slate."""
+def slate_markup(heading: str, received: datetime | None, now: datetime, dark: bool = False) -> str:
+    """Pango markup for a camera's offline slate (dimmer colours on the dark screen)."""
+    name_color, status_color, detail_color = (
+        SAVER_COLORS if dark else (SLATE_NAME_COLOR, SLATE_STATUS_COLOR, SLATE_DETAIL_COLOR)
+    )
     if received is None:
         detail = "No video received yet"
     else:
         when = _clock(received) if received.date() == now.date() else f"{received:%b} {received.day}, {_clock(received)}"
         detail = f"Last video {when} · {_elapsed((now - received).total_seconds())}"
     return (
-        f'<span foreground="{SLATE_NAME_COLOR}" weight="bold" size="large">{html.escape(display_name(heading), quote=False)}</span>\n'
-        f'<span foreground="{SLATE_STATUS_COLOR}" weight="bold">Camera offline — reconnecting</span>\n'
-        f'<span foreground="{SLATE_DETAIL_COLOR}" size="small">{html.escape(detail, quote=False)}</span>'
+        f'<span foreground="{name_color}" weight="bold" size="large">{html.escape(display_name(heading), quote=False)}</span>\n'
+        f'<span foreground="{status_color}" weight="bold">Camera offline — reconnecting</span>\n'
+        f'<span foreground="{detail_color}" size="small">{html.escape(detail, quote=False)}</span>'
     )
+
+
+def _bounce(position: float, velocity: float, half: float) -> tuple[float, float]:
+    """Keep a text centre inside [half, 1 - half], reversing at the edges."""
+    low, high = half, 1.0 - half
+    if low >= high:
+        return 0.5, velocity
+    if position < low:
+        return low + (low - position), abs(velocity)
+    if position > high:
+        return high - (position - high), -abs(velocity)
+    return position, velocity
 
 
 def _format_rate(bits_per_second: float) -> str:
@@ -162,7 +187,14 @@ class MonitorPlayer:
                 "showing_live": False, "restarting": False, "last_retry_at": self.started_at,
                 "last_slate_text": None, "retry_count": 0, "healthy_since": None,
                 "depay": self.pipeline.get_by_name(f"cctv_depay_{index}"), "not_linked_errors": 0,
+                "saver": self.pipeline.get_by_name(f"cctv_saver_{index}"), "saver_on": False,
+                "offline_since": self.started_at, "drift": None,
             }
+            if self.cameras[index]["saver"] is not None:
+                saver = self.cameras[index]["saver"]
+                for name in ("sink_0", "sink_1"):
+                    saver.get_static_pad(name).set_property("always-ok", True)
+                saver.set_property("active-pad", saver.get_static_pad("sink_0"))
             pad = live.get_static_pad("src")
             pad.add_probe(Gst.PadProbeType.BUFFER, self._on_camera_buffer, index)
             for name in ("sink_0", "sink_1"):
@@ -192,6 +224,7 @@ class MonitorPlayer:
         GLib.timeout_add(200, self._read_control)
         GLib.timeout_add(1000, self._update_overlay)
         GLib.timeout_add(500, self._check_cameras)
+        GLib.timeout_add(SAVER_TICK_MS, self._drift_slates)
         if self.splash_selector is not None and not fallback and not self.slate_splash:
             GLib.timeout_add(250, self._hide_splash)
 
@@ -250,6 +283,7 @@ class MonitorPlayer:
             camera["selector"].set_property("active-pad", camera["selector"].get_static_pad("sink_1"))
             camera["showing_live"] = True
             print(f"Camera {camera['heading']} delivering video", flush=True)
+            self._stop_saver(camera)
         return False
 
     def _holding_splash(self) -> bool:
@@ -261,7 +295,12 @@ class MonitorPlayer:
         camera = self.cameras[index]
         with self.lock:
             received = camera["last_received"]
-        slate_text = slate_markup(camera["heading"], received, datetime.now().astimezone())
+        if camera["showing_live"]:
+            camera["offline_since"] = time.monotonic()
+        if (not camera.get("saver_on") and camera.get("saver") is not None
+                and time.monotonic() - camera.get("offline_since", self.started_at) >= SAVER_AFTER_SECONDS):
+            self._start_saver(camera)
+        slate_text = slate_markup(camera["heading"], received, datetime.now().astimezone(), bool(camera.get("saver_on")))
         if camera["last_slate_text"] != slate_text:
             camera["offline"].set_property("markup", slate_text)
             camera["last_slate_text"] = slate_text
@@ -269,6 +308,58 @@ class MonitorPlayer:
             camera["selector"].set_property("active-pad", camera["selector"].get_static_pad("sink_0"))
             camera["showing_live"] = False
             print(f"Camera {camera['heading']} offline; showing local slate", flush=True)
+
+    def _start_saver(self, camera: dict) -> None:
+        saver = camera["saver"]
+        saver.set_property("active-pad", saver.get_static_pad("sink_1"))
+        camera["saver_on"] = True
+        camera["drift"] = [
+            random.uniform(0.3, 0.7), random.uniform(0.3, 0.7),
+            random.choice((-1, 1)) * SAVER_SPEED[0], random.choice((-1, 1)) * SAVER_SPEED[1],
+            time.monotonic(),
+        ]
+        print(f"Camera {camera['heading']} offline for {SAVER_AFTER_SECONDS // 60} min; "
+              "showing dark screen with drifting text", flush=True)
+
+    def _stop_saver(self, camera: dict) -> None:
+        if not camera.get("saver_on"):
+            return
+        camera["saver"].set_property("active-pad", camera["saver"].get_static_pad("sink_0"))
+        camera["offline"].set_property("xpos", SLATE_XPOS)
+        camera["offline"].set_property("ypos", SLATE_YPOS)
+        camera["saver_on"] = False
+        camera["drift"] = None
+        camera["last_slate_text"] = None
+
+    def _text_half_size(self, overlay) -> tuple[float, float]:
+        """Half the text block's size as a fraction of the picture, plus a small margin."""
+        try:
+            structure = overlay.get_static_pad("src").get_current_caps().get_structure(0)
+            width = structure.get_int("width")[1]
+            height = structure.get_int("height")[1]
+            text_width = overlay.get_property("text-width")
+            text_height = overlay.get_property("text-height")
+            if width > 0 and height > 0 and text_width > 0 and text_height > 0:
+                return min(0.5, text_width / width / 2 + 0.02), min(0.5, text_height / height / 2 + 0.02)
+        except Exception:
+            pass
+        return 0.27, 0.13
+
+    def _drift_slates(self) -> bool:
+        now = time.monotonic()
+        for camera in self.cameras.values():
+            drift = camera.get("drift")
+            if not camera.get("saver_on") or drift is None:
+                continue
+            x, y, vx, vy, last = drift
+            dt = min(now - last, 1.0)
+            half_w, half_h = self._text_half_size(camera["offline"])
+            x, vx = _bounce(x + vx * dt, vx, half_w)
+            y, vy = _bounce(y + vy * dt, vy, half_h)
+            camera["drift"] = [x, y, vx, vy, now]
+            camera["offline"].set_property("xpos", x)
+            camera["offline"].set_property("ypos", y)
+        return True
 
     def _check_cameras(self) -> bool:
         now = time.monotonic()
