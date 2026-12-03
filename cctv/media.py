@@ -180,7 +180,8 @@ def _preview_size(width: int, height: int, max_width: int = 640, max_height: int
 
 def _preview_branch(preview_id: str, width: int, height: int) -> str:
     key = re.sub(r"[^A-Za-z0-9_-]", "_", preview_id)[:48] or "default"
-    path = quote(f"/tmp/pi-cctv-monitor-preview-{key}-%05d.jpg")
+    # A new preview frame every five seconds goes to RAM, not the SD card.
+    path = quote(f"/dev/shm/pi-cctv-monitor-preview-{key}-%05d.jpg")
     return (
         "queue max-size-buffers=2 leaky=downstream ! videorate drop-only=true ! "
         "video/x-raw,framerate=1/5 ! videoscale add-borders=true ! "

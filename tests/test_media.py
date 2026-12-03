@@ -90,6 +90,7 @@ class MediaTests(unittest.TestCase):
         self.assertIn("No camera assigned", command)
         self.assertIn("connector-id=42", command)
         self.assertIn("pi-cctv-monitor-preview-monitor-1", command)
+        self.assertIn("location=/dev/shm/pi-cctv-monitor-preview-", command)
         self.assertIn("video/x-raw,format=I420,width=1024,height=768,pixel-aspect-ratio=1/1,framerate=5/1", command)
 
     def test_monitor_fits_video_to_detected_display_aspect(self):

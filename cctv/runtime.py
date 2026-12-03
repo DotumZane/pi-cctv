@@ -132,6 +132,49 @@ def start_monitor_splash_setup(role: str, install_dir: Path = Path("/opt/pi-cctv
         print(f"Unable to start monitor splash setup: {_command_output(result)}", flush=True)
 
 
+def start_system_tuning(install_dir: Path = Path("/opt/pi-cctv")) -> None:
+    """Apply the boot-speed and SD-card-wear settings once per version, off the video path."""
+    script = install_dir / "scripts/tune-pi-system.sh"
+    if not script.is_file() or os.geteuid() != 0:
+        return
+    result = subprocess.run([
+        "systemd-run", "--quiet", "--no-block", "--collect",
+        f"--unit=pi-cctv-system-tuning-{os.getpid()}",
+        f"--setenv=CCTV_INSTALL_DIR={install_dir}",
+        "/bin/bash", str(script),
+    ], capture_output=True, text=True, timeout=10, check=False)
+    if result.returncode:
+        print(f"Unable to start system tuning: {_command_output(result)}", flush=True)
+
+
+# Boot settings that are only meant for troubleshooting. Left on, they slow
+# every boot and write far more to the SD card.
+DEBUG_BOOT_OPTIONS = ("debug", "loglevel=7", "loglevel=8", "systemd.log_level=debug", "udev.log_level=debug",
+                      "rd.udev.log_level=debug", "systemd.log_target=console", "systemd.show_status=1",
+                      "systemd.default_standard_output=journal+console",
+                      "systemd.default_standard_error=journal+console")
+
+
+def system_warnings(cmdline_path: Path = Path("/proc/cmdline")) -> list[str]:
+    """Return plain-language warnings about settings that hurt boot time or the SD card."""
+    try:
+        options = cmdline_path.read_text().split()
+    except OSError:
+        return []
+    found = [option for option in options if option in DEBUG_BOOT_OPTIONS]
+    if not found:
+        return []
+    return [f"Troubleshooting boot logging is on ({', '.join(found)}); it slows boot and wears the SD card"]
+
+
+def system_tuning_summary(path: Path = Path("/var/lib/pi-cctv/system-tuning.json")) -> dict:
+    try:
+        summary = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return summary if isinstance(summary, dict) else {}
+
+
 def camera_module_detected(force: bool = False) -> bool | None:
     """Return whether libcamera currently sees a camera sensor.
 
@@ -314,6 +357,8 @@ def collect_diagnostics(role: str, device_id: str, media_server: str, processes:
             checks.append({"service":service,"active":p.stdout.strip()=="active","state":p.stdout.strip() or "unknown"})
         except (OSError,subprocess.SubprocessError): checks.append({"service":service,"active":False,"state":"unavailable"})
     result["services"]=checks
+    result["system_warnings"] = system_warnings()
+    result["system_tuning"] = system_tuning_summary()
     result["traffic"] = diagnostics.network_traffic()
     lines = diagnostics.journal_lines()
     result["events"] = diagnostics.log_events(lines)
@@ -785,7 +830,7 @@ class DeviceRuntime:
     def heartbeat(self) -> None:
         payload = {"runtime": "v1", "agent_version": __agent_version__,
                    "metrics": system_metrics(include_camera=self.role == "camera", include_display=self.role == "monitor"),
-                   "recent_logs": recent_logs()}
+                   "recent_logs": recent_logs(), "system_warnings": system_warnings()}
         if self.role == "camera":
             payload["direct_rtsp_ready"] = camera_stream_published("127.0.0.1", self.device_id)
         if self.role == "monitor":
@@ -1333,7 +1378,7 @@ class DeviceRuntime:
         patterns = {
             path.replace("%05d", "*")
             for command in self.last_command
-            for path in re.findall(r"/tmp/pi-cctv-monitor-preview-[A-Za-z0-9_-]+-%05d\.jpg", command)
+            for path in re.findall(r"/(?:tmp|dev/shm)/pi-cctv-monitor-preview-[A-Za-z0-9_-]+-%05d\.jpg", command)
         }
         for filename in {name for pattern in patterns for name in glob.glob(pattern)}:
             try:
@@ -1422,6 +1467,10 @@ class DeviceRuntime:
                 start_monitor_splash_setup(self.role)
             except (OSError, subprocess.SubprocessError) as exc:
                 print(f"Unable to start monitor splash setup: {exc}", flush=True)
+            try:
+                start_system_tuning()
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"Unable to start system tuning: {exc}", flush=True)
             if self.role == "camera":
                 relay = subprocess.run(["systemctl", "enable", "--now", "pi-cctv-relay.service"],
                                        capture_output=True, text=True, timeout=20, check=False)

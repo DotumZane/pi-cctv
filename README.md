@@ -200,7 +200,7 @@ sudo bash install.sh --role camera --name "Saw 1" --location "Line 1" \
   --server http://SERVER:8080 --media-server MEDIA_SERVER --token ADMIN_TOKEN
 ```
 
-The installer creates and enables `pi-cctv-agent.service`, which restarts automatically after failures and starts after network-online.
+The installer creates and enables `pi-cctv-agent.service`, which restarts automatically after failures. It starts as soon as local networking is configured rather than waiting for the network to be fully online, so monitors show the standby screen immediately and connect when the network comes up. On every Pi the agent also runs `scripts/tune-pi-system.sh` once per version: it turns off cloud-init after first setup and the automatic apt, Bluetooth and modem services, keeps the system journal in RAM (recent logs still reach the dashboard with each heartbeat), mounts the root file system with `noatime`, moves swap to compressed RAM, and adds `quiet` to the kernel command line. Changes are listed in the diagnostics report, and the Devices page flags a Pi that still has troubleshooting boot logging switched on.
 
 ### Server-managed phone setup Wi-Fi
 

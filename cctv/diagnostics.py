@@ -161,6 +161,8 @@ def summarize(report: dict) -> dict:
     if role == "monitor" and metrics.get("display_detected") is False:
         problems.append("No display is detected")
 
+    problems.extend(report.get("system_warnings") or [])
+
     temperature = metrics.get("cpu_temperature_c")
     if isinstance(temperature, (int, float)):
         if temperature >= 80:

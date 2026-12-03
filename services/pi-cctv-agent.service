@@ -1,7 +1,10 @@
 [Unit]
 Description=Pi CCTV V1 device agent
-After=network-online.target
-Wants=network-online.target
+# Start as soon as local networking is configured instead of waiting for the
+# network to be "fully online": the standby screen appears at once and video
+# and enrollment connect as soon as the network is up.
+After=network.target
+Wants=network.target
 
 [Service]
 Type=simple
