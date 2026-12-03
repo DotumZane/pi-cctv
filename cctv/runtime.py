@@ -175,6 +175,36 @@ def camera_module_detected(force: bool = False) -> bool | None:
     return None
 
 
+_network_sample: dict = {}
+
+
+def network_rate_metrics(clock: Callable[[], float] = time.monotonic,
+                         read: Callable[[], str] | None = None) -> dict[str, float]:
+    """Upload/download rate of the busiest interface since the previous call (one heartbeat)."""
+    try:
+        counters = diagnostics.interface_bytes(read or (lambda: open("/proc/net/dev").read()))
+    except OSError:
+        return {}
+    moment = clock()
+    previous, previous_at = _network_sample.get("counters"), _network_sample.get("at")
+    if previous and previous_at is not None and moment - previous_at < 1:
+        return {}  # Too soon after another reading to give a steady rate; keep the older sample.
+    _network_sample.update(counters=counters, at=moment)
+    if not previous or previous_at is None or moment - previous_at > 120:
+        return {}
+    elapsed = moment - previous_at
+    rates = []
+    for name, (received, sent) in counters.items():
+        if name in previous:
+            down = max(0, received - previous[name][0]) * 8 / elapsed / 1_000_000
+            up = max(0, sent - previous[name][1]) * 8 / elapsed / 1_000_000
+            rates.append((up + down, up, down))
+    if not rates:
+        return {}
+    _total, up, down = max(rates)
+    return {"network_tx_mbps": round(up, 2), "network_rx_mbps": round(down, 2)}
+
+
 def system_metrics(include_camera: bool = False, include_display: bool = False) -> dict[str, float | int | bool]:
     metrics: dict[str, float | int | bool] = {}
     try:
@@ -195,6 +225,12 @@ def system_metrics(include_camera: bool = False, include_display: bool = False) 
         metrics["uptime_seconds"] = int(float(open("/proc/uptime").read().split()[0]))
     except (OSError, ValueError, IndexError):
         pass
+    try:
+        usage = shutil.disk_usage("/")
+        metrics["disk_used_percent"] = round(100 * usage.used / usage.total, 1)
+    except (OSError, ZeroDivisionError):
+        pass
+    metrics.update(network_rate_metrics())
     if include_camera:
         detected = camera_module_detected()
         if detected is not None:

@@ -87,7 +87,7 @@ def _time(line: str) -> datetime | None:
         return None
 
 
-def _interface_bytes(read: Callable[[], str]) -> dict[str, tuple[int, int]]:
+def interface_bytes(read: Callable[[], str]) -> dict[str, tuple[int, int]]:
     counters = {}
     for line in read().splitlines()[2:]:
         name, _, data = line.partition(":")
@@ -107,9 +107,9 @@ def network_traffic(seconds: float = 2.0, read: Callable[[], str] | None = None,
     """Measure the busiest interface's upload and download rate over a short window."""
     read = read or (lambda: open("/proc/net/dev").read())
     try:
-        before = _interface_bytes(read)
+        before = interface_bytes(read)
         sleep(seconds)
-        after = _interface_bytes(read)
+        after = interface_bytes(read)
     except OSError:
         return {}
     rates = []

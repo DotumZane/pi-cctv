@@ -100,5 +100,26 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(traffic, {"interface": "eth0", "upload_mbps": 6.0, "download_mbps": 1.0, "sample_seconds": 2.0})
 
 
+class HeartbeatMetricTests(unittest.TestCase):
+    def test_network_rate_comes_from_the_change_since_the_last_heartbeat(self):
+        from cctv import runtime
+        runtime._network_sample.clear()
+        samples = iter([
+            "h\nh\n eth0: 1000 0 0 0 0 0 0 0 2000 0\n wlan0: 0 0 0 0 0 0 0 0 0 0\n",
+            "h\nh\n eth0: 1001000 0 0 0 0 0 0 0 2002000 0\n wlan0: 0 0 0 0 0 0 0 0 0 0\n",
+            "h\nh\n eth0: 1002000 0 0 0 0 0 0 0 2003000 0\n wlan0: 0 0 0 0 0 0 0 0 0 0\n",
+        ])
+        times = iter([100.0, 105.0, 105.5])
+        clock, read = (lambda: next(times)), (lambda: next(samples))
+        self.assertEqual(runtime.network_rate_metrics(clock, read), {})
+        self.assertEqual(runtime.network_rate_metrics(clock, read), {"network_tx_mbps": 3.2, "network_rx_mbps": 1.6})
+        self.assertEqual(runtime.network_rate_metrics(clock, read), {})  # half a second later: too soon
+        runtime._network_sample.clear()
+
+    def test_heartbeat_metrics_include_sd_card_use(self):
+        from cctv import runtime
+        self.assertIn("disk_used_percent", runtime.system_metrics())
+
+
 if __name__ == "__main__":
     unittest.main()
