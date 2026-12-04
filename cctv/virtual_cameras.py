@@ -8,7 +8,9 @@ Each virtual camera:
 * joins the dashboard the way a new Pi does: it appears under pending devices
   and someone adopts it there, so this tool never needs a dashboard login;
 * then checks in every few seconds as a current camera agent, so monitors read
-  its video straight from this computer.
+  its video straight from this computer;
+* copies its stream to the dashboard's media server like a camera Pi, for
+  live views and recording (``--no-nvr`` turns this off).
 
 Needs ``mediamtx`` and GStreamer (``gst-launch-1.0`` with x264enc, textoverlay
 and rtspclientsink) on the PATH. State, including each camera's device token,
@@ -76,6 +78,13 @@ def publisher_command(camera_id: str, label: str, index: int, rtsp_port: int = 8
     ]
 
 
+def forwarder_command(camera_id: str, media_server: str, rtsp_port: int = 8554) -> list[str]:
+    """Copy the camera stream to the dashboard's media server (live views and recording), as a camera Pi does."""
+    return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning", "-rtsp_transport", "tcp",
+            "-i", f"rtsp://127.0.0.1:{rtsp_port}/{camera_id}", "-map", "0:v:0", "-c:v", "copy", "-an",
+            "-f", "rtsp", "-rtsp_transport", "tcp", f"rtsp://{media_server}:8554/{camera_id}"]
+
+
 def heartbeat_payload() -> dict:
     return {
         "runtime": "v1", "agent_version": __agent_version__, "virtual": True,
@@ -122,11 +131,14 @@ class StateFile:
 
 class VirtualCamera(threading.Thread):
     def __init__(self, index: int, pairing_id: str, server: dict, state: StateFile, ca_dir: Path,
-                 rtsp_port: int, stop: threading.Event) -> None:
+                 rtsp_port: int, stop: threading.Event, forward_to_nvr: bool = True) -> None:
         super().__init__(daemon=True, name=pairing_id)
         self.index, self.pairing_id, self.server, self.state = index, pairing_id, server, state
         self.ca_dir, self.rtsp_port, self.stop = ca_dir, rtsp_port, stop
+        self.forward_to_nvr = forward_to_nvr
         self.publisher: subprocess.Popen | None = None
+        self.forwarder: subprocess.Popen | None = None
+        self.publisher_started = 0.0
 
     def log(self, message: str) -> None:
         print(f"[{self.pairing_id}] {message}", flush=True)
@@ -186,22 +198,32 @@ class VirtualCamera(threading.Thread):
         return self.state.camera(self.pairing_id)
 
     def _keep_publishing(self, device_id: str, label: str) -> None:
-        if self.publisher is not None and self.publisher.poll() is None:
-            return
-        if self.publisher is not None:
-            self.log("test picture stopped; restarting it")
-        self.publisher = subprocess.Popen(
-            publisher_command(device_id, label, self.index, self.rtsp_port),
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-        )
+        if self.publisher is None or self.publisher.poll() is not None:
+            if self.publisher is not None:
+                self.log("test picture stopped; restarting it")
+            self.publisher = subprocess.Popen(
+                publisher_command(device_id, label, self.index, self.rtsp_port),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+            self.publisher_started = time.monotonic()
+        # Give the test picture a moment to reach the relay before copying it on.
+        if (self.forward_to_nvr and time.monotonic() - self.publisher_started > 3
+                and (self.forwarder is None or self.forwarder.poll() is not None)):
+            if self.forwarder is not None:
+                self.log("copy to the dashboard media server stopped; restarting it")
+            self.forwarder = subprocess.Popen(
+                forwarder_command(device_id, self.server["media_server"], self.rtsp_port),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
 
     def _stop_publisher(self) -> None:
-        if self.publisher is not None and self.publisher.poll() is None:
-            os.killpg(self.publisher.pid, signal.SIGINT)
-            try:
-                self.publisher.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(self.publisher.pid, signal.SIGKILL)
+        for process in (self.forwarder, self.publisher):
+            if process is not None and process.poll() is None:
+                os.killpg(process.pid, signal.SIGINT)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
 
 
 def choose_server(url: str) -> dict:
@@ -232,6 +254,8 @@ def main() -> None:
                         help="pending device name prefix")
     parser.add_argument("--server", default="", help="dashboard device address, e.g. https://192.168.10.10:8443 (default: find it on the LAN)")
     parser.add_argument("--rtsp-port", type=int, default=8554)
+    parser.add_argument("--no-nvr", action="store_true",
+                        help="do not copy the streams to the dashboard (no live views or recording)")
     parser.add_argument("--state", type=Path, default=ROOT / "data" / "virtual-cameras.json")
     args = parser.parse_args()
     for tool in ("mediamtx", "gst-launch-1.0"):
@@ -251,7 +275,7 @@ def main() -> None:
     state = StateFile(args.state)
     cameras = [
         VirtualCamera(index, f"{args.prefix}-{index + 1}", server, state, args.state.parent / "virtual-camera-cas",
-                      args.rtsp_port, stop)
+                      args.rtsp_port, stop, forward_to_nvr=not args.no_nvr)
         for index in range(args.count)
     ]
     for camera in cameras:

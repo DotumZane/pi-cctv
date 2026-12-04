@@ -1,7 +1,7 @@
 import unittest
 
 from cctv import __agent_version__
-from cctv.virtual_cameras import TILE_SCRIPT, heartbeat_payload, publisher_command, relay_config_text
+from cctv.virtual_cameras import TILE_SCRIPT, forwarder_command, heartbeat_payload, publisher_command, relay_config_text
 
 
 class VirtualCameraTests(unittest.TestCase):
@@ -19,6 +19,13 @@ class VirtualCameraTests(unittest.TestCase):
         self.assertIn("key-int-max=30", command)
         self.assertIn("location=rtsp://127.0.0.1:8554/virtual-cam-1", command)
         self.assertNotEqual(publisher_command("a", "a", 0)[4], publisher_command("b", "b", 1)[4])
+
+    def test_stream_is_copied_to_the_dashboard_media_server_like_a_camera(self):
+        command = forwarder_command("virtual-cam-1", "192.0.2.10")
+        self.assertEqual(command[0], "ffmpeg")
+        self.assertIn("rtsp://127.0.0.1:8554/virtual-cam-1", command)
+        self.assertEqual(command[-1], "rtsp://192.0.2.10:8554/virtual-cam-1")
+        self.assertEqual(command[command.index("-c:v") + 1], "copy")
 
     def test_check_in_reports_a_current_camera_with_a_tile_stream(self):
         payload = heartbeat_payload()
