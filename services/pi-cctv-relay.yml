@@ -17,7 +17,7 @@ authInternalUsers:
       - action: read
       - action: playback
 paths:
-  # <camera>/tile is a small (960x540) copy of the camera stream for monitor
+  # <camera>/tile is a small (848x480) copy of the camera stream for monitor
   # 2x2 tiles. It is made only while a monitor is watching it and stops 10 s
   # after the last one leaves. The full stream is never touched.
   "~^([A-Za-z0-9_.-]+)/tile$":

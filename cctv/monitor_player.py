@@ -37,6 +37,9 @@ FALLBACK_WHEN_PUBLISHED_SECONDS = 30.0
 # this long the decoder is wedged and the player restarts.
 SOURCE_STOP_TIMEOUT = 4.0
 RECONNECT_AFTER_SECONDS = 8.0
+# Elements whose end of stream would be unexpected (see _trace_end_of_stream).
+TRACED_EOS_FACTORIES = {"imagefreeze", "input-selector", "textoverlay", "queue", "identity",
+                        "tee", "videotestsrc", "compositor"}
 # Seconds between 1900 (NTP's epoch, used by RTCP sender reports) and 1970.
 NTP_UNIX_OFFSET = 2208988800
 # The player restarts itself if the display has not been playing this long,
@@ -292,6 +295,15 @@ class MonitorPlayer:
             depay_sink = camera["depay"].get_static_pad("sink") if camera["depay"] is not None else None
             if depay_sink is not None:
                 depay_sink.add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, self._on_camera_event, index)
+        # A 2x2 tile never legitimately ends (cameras are reconnected above).
+        # On the Pi's GStreamer an end of stream reached the display from the
+        # 2x2 and stopped the player; keep it out of the compositor, and log
+        # where the first ones come from.
+        compositor = self.pipeline.get_by_name("compositor")
+        if compositor is not None:
+            for pad in compositor.sinkpads:
+                pad.add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, self._on_tile_event, pad.get_name())
+        self._trace_end_of_stream()
         tee = self.pipeline.get_by_name("monitor_out")
         if tee:
             sink_pad = tee.get_static_pad("sink")
@@ -719,6 +731,41 @@ class MonitorPlayer:
             return self.Gst.PadProbeReturn.OK
         self.GLib.idle_add(self._on_camera_ended, index)
         return self.Gst.PadProbeReturn.DROP
+
+    def _on_tile_event(self, _pad, info, name):
+        event = info.get_event()
+        if event is None or event.type != self.Gst.EventType.EOS:
+            return self.Gst.PadProbeReturn.OK
+        self._log_once(f"tile-eos:{name}", f"2x2 tile {name} sent end of stream; ignoring it")
+        return self.Gst.PadProbeReturn.DROP
+
+    def _trace_end_of_stream(self) -> None:
+        """Log the first elements to send end of stream in the player's first minute."""
+        traced = {"count": 0}
+
+        def probe(pad, info, element_name):
+            event = info.get_event()
+            if (event is not None and event.type == self.Gst.EventType.EOS and traced["count"] < 12
+                    and time.monotonic() - self.started_at < 60):
+                traced["count"] += 1
+                self._log_once(f"eos:{element_name}", f"End of stream from {element_name}")
+            return self.Gst.PadProbeReturn.OK
+
+        iterator = self.pipeline.iterate_recurse()
+        while True:
+            result, element = iterator.next()
+            if result == self.Gst.IteratorResult.RESYNC:
+                iterator.resync()
+                continue
+            if result != self.Gst.IteratorResult.OK:
+                break
+            factory = element.get_factory().get_name() if element.get_factory() else ""
+            # The logo's decoder ends after its one frame by design (imagefreeze
+            # repeats it), so only trace from imagefreeze onward.
+            if factory not in TRACED_EOS_FACTORIES:
+                continue
+            for pad in element.srcpads:
+                pad.add_probe(self.Gst.PadProbeType.EVENT_DOWNSTREAM, probe, element.get_name())
 
     def _on_camera_ended(self, index: int) -> bool:
         camera = self.cameras.get(index)

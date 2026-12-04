@@ -451,3 +451,17 @@ class SplashRecoveryTests(unittest.TestCase):
         self.assertEqual(player._camera_delay_text(), "Trimmer Outfeed Camera 180 ms")
         player.cameras[0]["showing_live"] = False
         self.assertEqual(player._camera_delay_text(), "unavailable")
+
+    def test_end_of_stream_from_a_2x2_tile_is_kept_from_the_display(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.Gst = Mock()
+        player.Gst.EventType.EOS = "eos"
+        player.Gst.PadProbeReturn.DROP = "drop"
+        player.Gst.PadProbeReturn.OK = "ok"
+        eos = Mock(); eos.get_event.return_value = Mock(type="eos")
+        other = Mock(); other.get_event.return_value = Mock(type="segment")
+        with patch("builtins.print") as printed:
+            self.assertEqual(player._on_tile_event(None, eos, "sink_2"), "drop")
+            self.assertEqual(player._on_tile_event(None, eos, "sink_2"), "drop")
+        printed.assert_called_once()  # logged once, not every time
+        self.assertEqual(player._on_tile_event(None, other, "sink_2"), "ok")

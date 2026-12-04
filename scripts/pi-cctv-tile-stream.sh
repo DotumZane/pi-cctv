@@ -4,8 +4,12 @@
 # watching <camera>/tile; G1 is the camera path and MTX_PATH the tile path.
 set -u
 port="${RTSP_PORT:-8554}"
-width="${CCTV_TILE_WIDTH:-960}"
-height="${CCTV_TILE_HEIGHT:-540}"
+# 848x480 rather than 960x540: the Pi 4's video encoder is already near its
+# limit with the camera's own 1080p30 stream, and a 960x540 copy pushed it
+# just past, so the copy fell behind (its delay climbed until the relay
+# dropped it). 848x480 is about 20% less work and still 30 fps.
+width="${CCTV_TILE_WIDTH:-848}"
+height="${CCTV_TILE_HEIGHT:-480}"
 bitrate="${CCTV_TILE_BITRATE:-1800000}"
 has() { gst-inspect-1.0 "$1" >/dev/null 2>&1; }
 
