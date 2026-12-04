@@ -660,6 +660,12 @@ class MonitorPlayer:
         if camera is not None and _source is not None:
             # Shows how long a camera takes from connecting to its first picture.
             print(f"Camera {camera['heading']} connected to {_source.get_property('location')}", flush=True)
+            # A stream that has only just connected (an on-demand 2x2 tile stream
+            # can take seconds to start) gets the full wait for its first picture
+            # instead of being restarted for time spent before it connected.
+            connected_at = time.monotonic()
+            for tile in self._tiles_sharing(index):
+                self.cameras[tile]["last_retry_at"] = max(self.cameras[tile].get("last_retry_at", 0.0), connected_at)
         # gst-launch links an RTSP source's video pad only the first time it
         # appears. After a camera reboot the reconnected source adds a new pad,
         # so link it here instead of restarting the player (which blanks the

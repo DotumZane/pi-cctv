@@ -208,12 +208,17 @@ def _preview_branch(preview_id: str, width: int, height: int) -> str:
     )
 
 
-def _splash_branch(width: int, height: int) -> str:
-    """Decode the bundled PNG logo in user space and fit it to the active display."""
+def _splash_branch(width: int, height: int, fps: int = 5) -> str:
+    """Decode the bundled PNG logo in user space and fit it to the active display.
+
+    The logo is scaled once, before imagefreeze repeats it, so a higher frame
+    rate (matching the 2x2 output) costs only buffer pushes.
+    """
     splash = quote(SPLASH_IMAGE)
+    still = STANDBY_CAPS.format(width=width, height=height).replace(",framerate=5/1", "")
     return (
-        f"filesrc location={splash} ! pngdec ! videoconvert ! imagefreeze is-live=true ! "
-        f"videoscale add-borders=true ! videoconvert ! {STANDBY_CAPS.format(width=width, height=height)} ! "
+        f"filesrc location={splash} ! pngdec ! videoconvert ! videoscale add-borders=true ! videoconvert ! "
+        f"{still} ! imagefreeze is-live=true ! {still},framerate={fps}/1 ! "
         "queue max-size-buffers=2 leaky=downstream ! cctv_splash_selector.sink_1"
     )
 
@@ -235,6 +240,12 @@ def idle_monitor_pipeline(preview_id: str = "default", connector_id: str | None 
         "cctv_splash_selector.sink_0 "
         f"{_splash_branch(width, height)}"
     )
+
+
+# The 2x2 output rate. Without it the compositor takes its rate from the first
+# input to negotiate, the 5 fps offline slates, and camera tiles then update
+# only every few seconds.
+QUAD_FPS = 30
 
 
 def quad_pipeline(stream_urls: list[str | None], width: int = 1920, height: int = 1080, preview_id: str = "default",
@@ -302,11 +313,11 @@ def quad_pipeline(stream_urls: list[str | None], width: int = 1920, height: int 
         + "monitor_out. ! queue max-size-buffers=2 leaky=downstream ! kmssink sync=false "
         + f"monitor_out. ! {_preview_branch(preview_id, preview_width, preview_height)} "
         + " ".join(branches)
-        + f" compositor name=compositor ignore-inactive-pads=true background=black {positions} ! video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1 ! "
+        + f" compositor name=compositor ignore-inactive-pads=true background=black {positions} ! video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1,framerate={QUAD_FPS}/1 ! "
         + camera_overlay
         + 'textoverlay name=cctv_stats text="" silent=true font-desc="Sans 12" '
         + "halignment=left valignment=top xpad=18 ypad=18 shaded-background=true ! cctv_splash_selector.sink_0 "
-        + f"{_splash_branch(width, height)}"
+        + f"{_splash_branch(width, height, QUAD_FPS)}"
     )
 
 

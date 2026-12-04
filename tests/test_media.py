@@ -65,7 +65,7 @@ class MediaTests(unittest.TestCase):
         from cctv.media import MonitorMedia, idle_monitor_pipeline, quad_pipeline, STANDBY_CAPS
         single = MonitorMedia("rtsp://server/cam", width=1280, height=720).pipeline()
         caps = STANDBY_CAPS.format(width=1280, height=720)
-        self.assertIn(f"{caps} ! queue max-size-buffers=2 leaky=downstream ! cctv_splash_selector.sink_1", single)
+        self.assertIn(f"imagefreeze is-live=true ! {caps} ! queue max-size-buffers=2 leaky=downstream ! cctv_splash_selector.sink_1", single)
         self.assertIn(f"{caps} ! cctv_saver_0.sink_0", single)
         self.assertIn(f"pattern=black ! {caps} ! cctv_saver_0.sink_1", single)
         idle = idle_monitor_pipeline(width=1280, height=720)
@@ -73,8 +73,11 @@ class MediaTests(unittest.TestCase):
         self.assertIn(f"{caps} ! queue max-size-buffers=2 leaky=downstream ! cctv_splash_selector.sink_1", idle)
         quad = quad_pipeline(["rtsp://server/a"], 1920, 1080)
         self.assertIn("compositor name=compositor", quad)
-        self.assertIn("! video/x-raw,format=I420,width=1920,height=1080,pixel-aspect-ratio=1/1 !", quad)
-        self.assertIn(STANDBY_CAPS.format(width=1920, height=1080) + " ! queue", quad)
+        # The startup logo and the 2x2 output share one format, frame rate included,
+        # so the display is not renegotiated when the logo hands over.
+        output = "video/x-raw,format=I420,width=1920,height=1080,pixel-aspect-ratio=1/1,framerate=30/1"
+        self.assertIn(f"! {output} ! textoverlay name=cctv_stats", quad)
+        self.assertIn(f"imagefreeze is-live=true ! {output} ! queue max-size-buffers=2 leaky=downstream ! cctv_splash_selector.sink_1", quad)
 
     def test_offline_slate_shows_status_under_rsg_logo(self):
         command = MonitorMedia("rtsp://media:8554/cam-1", width=1280, height=720).pipeline()
@@ -146,7 +149,7 @@ class MediaTests(unittest.TestCase):
     def test_quad_layout_uses_detected_output_dimensions(self):
         command = quad_pipeline(["rtsp://media:8554/cam-1", "rtsp://media:8554/cam-2"], width=1280, height=720)
         self.assertIn("sink_1::xpos=640 sink_1::ypos=0", command)
-        self.assertIn("video/x-raw,format=I420,width=1280,height=720,pixel-aspect-ratio=1/1 ! textoverlay name=cctv_stats", command)
+        self.assertIn("video/x-raw,format=I420,width=1280,height=720,pixel-aspect-ratio=1/1,framerate=30/1 ! textoverlay name=cctv_stats", command)
         self.assertIn("video/x-raw,width=640,height=360,pixel-aspect-ratio=1/1 ! tee name=cctv_fan_0", command)
         self.assertIn("cctv_fan_0. ! queue name=cctv_tile_0_from_0 max-size-buffers=2 leaky=downstream ! identity name=cctv_live_0", command)
         self.assertIn("sink_3::xpos=640 sink_3::ypos=360", command)
