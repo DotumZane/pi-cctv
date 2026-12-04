@@ -310,4 +310,12 @@ python3 -m cctv.simulate --server http://SERVER:8080 --token ADMIN_TOKEN
 
 By default this provisions 26 virtual cameras, 23 virtual monitors, and a mix of single and 2×2 assignments.
 
+To load-test real monitor Pis with more cameras than you have, run pretend camera Pis on a Mac or PC on the camera network. Each one sends a labelled 1080p30 test picture with a running clock from a camera relay on that computer, including the small 2×2 tile stream:
+
+```bash
+python3 -m cctv.virtual_cameras --count 3 --server https://DASHBOARD:8443
+```
+
+They appear under pending devices; adopt each as a camera, then assign them to monitors like any camera. Leave out `--server` to find the dashboard on the LAN. Needs `mediamtx` and GStreamer (`brew install mediamtx gstreamer` on a Mac). Stop with Ctrl-C and remove the cameras from Devices when finished.
+
 See [`docs/latency-test.md`](docs/latency-test.md) for the required end-to-end measurement procedure and [`docs/architecture.md`](docs/architecture.md) for the V1 system boundaries.
