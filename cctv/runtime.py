@@ -391,7 +391,8 @@ def collect_log_export(hours: int, limit: int = 500_000) -> list[str]:
     bounded_hours = max(1, min(int(hours), 168))
     try:
         result = subprocess.run(
-            ["journalctl", "-u", "pi-cctv-agent", "--since", f"{bounded_hours} hours ago",
+            # The relay's log includes the camera's on-demand 2x2 tile stream.
+            ["journalctl", "-u", "pi-cctv-agent", "-u", "pi-cctv-relay", "--since", f"{bounded_hours} hours ago",
              "--no-pager", "-o", "short-iso"],
             capture_output=True, text=True, timeout=20, check=False,
         )

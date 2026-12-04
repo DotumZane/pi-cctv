@@ -630,3 +630,15 @@ class RuntimeTests(unittest.TestCase):
                 self.assertTrue(store.device_token_valid("cam-1", token))
             finally:
                 store.close()
+
+
+class LogExportTests(unittest.TestCase):
+    def test_log_export_includes_the_camera_relay(self):
+        # The relay runs each camera's on-demand 2x2 tile stream; without its
+        # log a dropping tile stream leaves no trace in the download.
+        from cctv.runtime import collect_log_export
+        with patch("cctv.runtime.subprocess.run", return_value=Mock(returncode=0, stdout="a\nb\n", stderr="")) as run:
+            self.assertEqual(collect_log_export(48), ["a", "b"])
+        command = run.call_args.args[0]
+        self.assertIn("pi-cctv-agent", command)
+        self.assertIn("pi-cctv-relay", command)
