@@ -177,6 +177,28 @@ class ApiTests(unittest.TestCase):
         self.assertNotEqual(changed["version"], first["version"])
         self.assertLess(time.monotonic() - started, 5)
 
+    def test_two_by_two_tile_choice_is_kept_with_empty_tiles_before_it(self):
+        self.call("POST", "/api/devices", {"id": "cam-1", "kind": "camera", "name": "Saw"})
+        self.call("POST", "/api/devices", {"id": "mon-1", "kind": "monitor", "name": "Monitor"})
+        status, saved = self.call("PUT", "/api/monitors/mon-1/assignment", {"layout": "2x2", "cameras": ["cam-1", "", "", "cam-1"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(saved["cameras"]), ["cam-1", "", "", "cam-1"])
+        for cameras in (["cam-1", ""], ["", "nope"]):
+            self.assertEqual(self.call("PUT", "/api/monitors/mon-1/assignment", {"layout": "2x2", "cameras": cameras})[0], 400)
+        self.assertEqual(self.call("PUT", "/api/monitors/mon-1/assignment", {"layout": "single", "cameras": [""]})[0], 400)
+
+        # A monitor Pi too old to leave a tile empty gets the cameras packed together.
+        self.httpd.store.heartbeat("mon-1", "192.0.2.9", json.dumps({"agent_version": "0.1.83"}))
+        self.assertEqual(json.loads(self.call("GET", "/api/monitors/mon-1/assignment")[1]["cameras"]), ["cam-1", "cam-1"])
+        self.httpd.store.heartbeat("mon-1", "192.0.2.9", json.dumps({"agent_version": "0.1.84"}))
+        self.assertEqual(json.loads(self.call("GET", "/api/monitors/mon-1/assignment")[1]["cameras"]), ["cam-1", "", "", "cam-1"])
+
+        # Removing a camera empties its tiles without moving the others.
+        self.call("POST", "/api/devices", {"id": "cam-2", "kind": "camera", "name": "Edger"})
+        self.httpd.store.set_assignment("mon-1", "2x2", ["cam-2", "cam-1", "", "cam-2"])
+        self.httpd.store.delete_device("cam-2")
+        self.assertEqual(json.loads(self.httpd.store.assignment("mon-1")["cameras"]), ["", "cam-1"])
+
     def test_device_changes_reach_the_right_devices(self):
         store = self.httpd.store
         store.register({"id": "cam-1", "kind": "camera", "name": "Saw"})

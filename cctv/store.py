@@ -411,7 +411,15 @@ class Store:
                 outputs = json.loads(assignment["outputs"] or "[]")
             except (json.JSONDecodeError, TypeError):
                 continue
-            updated_cameras = [camera for camera in cameras if camera != device_id] if isinstance(cameras, list) else []
+            if not isinstance(cameras, list):
+                updated_cameras = []
+            elif assignment["layout"] == "2x2":
+                # Other cameras keep their tiles; only trailing empty tiles are dropped.
+                updated_cameras = ["" if camera == device_id else camera for camera in cameras]
+                while updated_cameras and not updated_cameras[-1]:
+                    updated_cameras.pop()
+            else:
+                updated_cameras = [camera for camera in cameras if camera != device_id]
             if isinstance(outputs, list):
                 for output in outputs:
                     if isinstance(output, dict) and isinstance(output.get("cameras"), list):

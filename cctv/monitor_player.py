@@ -17,6 +17,7 @@ from pathlib import Path
 
 OVERLAY_SECONDS = 60
 OFFLINE_AFTER_SECONDS = 3.0
+MAX_CAMERA_BRANCHES = 4
 RECONNECT_AFTER_SECONDS = 8.0
 
 
@@ -168,11 +169,12 @@ class MonitorPlayer:
             if fallback:
                 print("Monitor splash disabled after output stalled; using normal output", flush=True)
         self.cameras = {}
-        index = 0
-        while True:
+        # A 2×2 tile can be empty, so camera branches need not be numbered
+        # consecutively (a camera in tile 4 alone is branch 3).
+        for index in range(MAX_CAMERA_BRANCHES):
             selector = self.pipeline.get_by_name(f"cctv_selector_{index}")
             if selector is None:
-                break
+                continue
             live = self.pipeline.get_by_name(f"cctv_live_{index}")
             offline = self.pipeline.get_by_name(f"cctv_offline_{index}")
             source = self.pipeline.get_by_name(f"cctv_source_{index}")
@@ -202,7 +204,6 @@ class MonitorPlayer:
             # The standby pad is linked first. It is the only source allowed on
             # screen until a decoded frame from this camera actually arrives.
             selector.set_property("active-pad", selector.get_static_pad("sink_0"))
-            index += 1
         fallback = self.splash_fallback_file.exists()
         self.slate_splash = (
             self.splash_selector is not None and not fallback

@@ -455,17 +455,20 @@ def _assignment_camera_names(assignment: dict) -> list[str]:
     except (TypeError, json.JSONDecodeError):
         cameras = []
     names = assignment.get("camera_names") or {}
-    return [str(names.get(camera_id, camera_id)) for camera_id in cameras if camera_id]
+    # Empty 2×2 tiles stay in place ("") so each name lines up with its tile.
+    return [str(names.get(camera_id, camera_id)) if camera_id else "" for camera_id in cameras]
 
 
 def command_for_assignment(assignment: dict, media_server: str, settings: dict | None = None) -> str | None:
     settings = settings or {}
     cameras = json.loads(assignment.get("cameras", "[]")) if isinstance(assignment.get("cameras"), str) else assignment.get("cameras", [])
-    if not cameras:
+    cameras = [camera if isinstance(camera, str) else "" for camera in cameras] if isinstance(cameras, list) else []
+    if not any(cameras):
         width, height = _monitor_output_size(settings)
         return idle_monitor_pipeline(preview_id=settings.get("preview_id", "default"),
                                      width=width or 1280, height=height or 720)
-    urls = [_camera_url(camera, assignment, media_server) for camera in cameras]
+    # An empty 2×2 tile is "" and stays empty, so later cameras keep their tile.
+    urls = [_camera_url(camera, assignment, media_server) if camera else None for camera in cameras]
     camera_name = _assignment_camera_name(assignment) or settings.get("camera_name", "")
     width, height = _monitor_output_size(settings)
     if assignment.get("layout", "single") == "2x2":
@@ -475,7 +478,7 @@ def command_for_assignment(assignment: dict, media_server: str, settings: dict |
                              show_camera_name=settings.get("show_camera_name", False), camera_name=camera_name,
                              camera_names=_assignment_camera_names(assignment))
     return MonitorMedia(
-        urls[0], fullscreen=settings.get("kiosk", True), width=width, height=height,
+        next(url for url in urls if url), fullscreen=settings.get("kiosk", True), width=width, height=height,
         scale_mode=settings.get("scale_mode", "fit"),
         orientation=settings.get("orientation", 0), show_camera_name=settings.get("show_camera_name", False),
         show_timestamp=settings.get("show_timestamp", False), camera_name=camera_name,
@@ -1239,7 +1242,7 @@ class DeviceRuntime:
             changed = False
             sources = assignment.setdefault("camera_sources", {})
             for camera_id in camera_ids if isinstance(camera_ids, list) else []:
-                if not isinstance(camera_id, str):
+                if not isinstance(camera_id, str) or not camera_id:
                     continue
                 current_source = sources.get(camera_id, "")
                 if current_source and (assignment_online or camera_relay_reachable(current_source)):

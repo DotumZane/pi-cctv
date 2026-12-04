@@ -120,6 +120,20 @@ class MediaTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             quad_pipeline(["rtsp://x"] * 5)
 
+    def test_quad_keeps_a_camera_in_its_chosen_tile(self):
+        # Camera in tile 4 only: tiles 1-3 are empty, and the camera branch is number 3.
+        command = quad_pipeline([None, None, None, "rtsp://media:8554/cam-4"], width=1280, height=720,
+                                camera_names=["", "", "", "Saw"])
+        self.assertEqual(command.count("rtspsrc "), 1)
+        self.assertIn("rtspsrc name=cctv_source_3", command)
+        self.assertIn("input-selector name=cctv_selector_3 sync-streams=false ! compositor.sink_3", command)
+        self.assertNotIn("cctv_selector_0", command)
+        self.assertEqual(command.count('text="No camera assigned"'), 3)
+        self.assertIn("! compositor.sink_0", command)
+        self.assertIn('"Saw — Camera offline"', command)
+        with self.assertRaises(ValueError):
+            quad_pipeline([None, None])
+
     def test_quad_layout_uses_detected_output_dimensions(self):
         command = quad_pipeline(["rtsp://media:8554/cam-1", "rtsp://media:8554/cam-2"], width=1280, height=720)
         self.assertIn("sink_1::xpos=640 sink_1::ypos=0", command)

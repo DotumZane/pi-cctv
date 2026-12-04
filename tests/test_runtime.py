@@ -28,6 +28,18 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(runtime.watch_changes_once("a-0"), ("a-1", 0.0))
         self.assertTrue(runtime.wake.is_set())
 
+    def test_two_by_two_camera_stays_in_its_tile_when_earlier_tiles_are_empty(self):
+        assignment = {"layout": "2x2", "cameras": json.dumps(["cam-1", "", "", "cam-4"]),
+                      "camera_names": {"cam-1": "Saw", "cam-4": "Edger"}}
+        command = command_for_assignment(assignment, "media", {"width": 1280, "height": 720})
+        self.assertIn("rtspsrc name=cctv_source_0", command)
+        self.assertIn("rtspsrc name=cctv_source_3", command)
+        self.assertNotIn("cctv_source_1", command)
+        self.assertIn("cam-4", command[command.index("cctv_source_3"):])
+        self.assertEqual(command.count('text="No camera assigned"'), 2)
+        single = command_for_assignment({"layout": "single", "cameras": json.dumps(["cam-1"])}, "media")
+        self.assertIn("cam-1", single)
+
     def test_change_wait_backs_off_on_older_dashboards_and_outages(self):
         import urllib.error
         runtime = DeviceRuntime("monitor", "mon-1", "Monitor", "", "http://server", "media")

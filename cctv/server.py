@@ -89,6 +89,15 @@ def fleet_agent_version(host_update_dir: Path | str) -> str:
     return __agent_version__
 
 
+def monitor_keeps_empty_tiles(monitor: dict | None) -> bool:
+    """True when the monitor's Pi agent can show a 2×2 camera in a later tile with earlier tiles empty."""
+    try:
+        version = json.loads((monitor or {}).get("metadata") or "{}").get("agent_version", "")
+        return tuple(int(part) for part in version.split(".")) >= (0, 1, 84)
+    except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+        return False
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "PiCCTV/0.1"
 
@@ -1184,6 +1193,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             assignment = self.store.assignment(monitor_id) or {"monitor_id": monitor_id, "layout": "single", "cameras": "[]", "outputs": "[]"}
             monitor = self.store.device(monitor_id)
+            if not monitor_keeps_empty_tiles(monitor):
+                # Pi agents before 0.1.84 cannot leave a 2×2 tile empty in place.
+                try:
+                    assignment["cameras"] = json.dumps([camera for camera in json.loads(assignment.get("cameras") or "[]") if camera])
+                except (TypeError, json.JSONDecodeError):
+                    pass
             try:
                 monitor_settings = json.loads(monitor.get("metadata", "{}")).get("settings", {}) if monitor else {}
             except (TypeError, json.JSONDecodeError):
@@ -2172,7 +2187,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "a two-display monitor requires two single-camera outputs"}, HTTPStatus.BAD_REQUEST)
             elif display_count != 2 and outputs:
                 self.send_json({"error": "outputs are only used for two-display monitors"}, HTTPStatus.BAD_REQUEST)
-            elif len(cameras) > (2 if valid_outputs else (1 if payload["layout"] == "single" else 4)) or any(camera not in camera_ids for camera in cameras):
+            elif (len(cameras) > (2 if valid_outputs else (1 if payload["layout"] == "single" else 4))
+                  or not all(isinstance(camera, str) for camera in cameras)
+                  # A 2×2 tile left empty is saved as "" so later cameras keep their tile.
+                  or any(camera not in camera_ids for camera in cameras if camera or payload["layout"] != "2x2" or valid_outputs)
+                  or (cameras and not cameras[-1])):
                 self.send_json({"error": "invalid camera assignment"}, HTTPStatus.BAD_REQUEST)
             else:
                 assignment = self.store.set_assignment(monitor_id, payload["layout"], cameras, outputs)

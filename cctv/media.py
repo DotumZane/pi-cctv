@@ -234,17 +234,30 @@ def idle_monitor_pipeline(preview_id: str = "default", connector_id: str | None 
     )
 
 
-def quad_pipeline(stream_urls: list[str], width: int = 1920, height: int = 1080, preview_id: str = "default",
+def quad_pipeline(stream_urls: list[str | None], width: int = 1920, height: int = 1080, preview_id: str = "default",
                   scale_mode: str = "fit", show_camera_name: bool = False, camera_name: str = "",
                   camera_names: list[str] | None = None) -> str:
-    """Build a 2×2 decoder pipeline for one to four RTSP streams."""
-    if not 1 <= len(stream_urls) <= 4:
+    """Build a 2×2 decoder pipeline for one to four RTSP streams.
+
+    Tiles fill left to right, top to bottom. A ``None`` entry leaves that
+    tile empty, so a camera chosen for tile 4 stays in tile 4.
+    """
+    if len(stream_urls) > 4 or not any(stream_urls):
         raise ValueError("a 2x2 layout requires between one and four streams")
     cell_width, cell_height = max(1, width // 2), max(1, height // 2)
     scaling = (f"aspectratiocrop aspect-ratio={cell_width}/{cell_height} ! videoscale add-borders=false"
                if scale_mode == "fill" else "videoscale add-borders=true")
+    empty_tile = (
+        "videotestsrc is-live=true pattern=black ! "
+        f"video/x-raw,width={cell_width},height={cell_height},pixel-aspect-ratio=1/1,framerate=5/1 ! "
+        'textoverlay text="No camera assigned" font-desc="Sans 16" halignment=center valignment=center ! '
+        "queue max-size-buffers=2 leaky=downstream ! compositor.sink_{index}"
+    )
     branches = []
     for index, url in enumerate(stream_urls):
+        if not url:
+            branches.append(empty_tile.format(index=index))
+            continue
         branches.append(
             f"input-selector name=cctv_selector_{index} sync-streams=false ! compositor.sink_{index} "
             f"{_offline_branch(index, (camera_names or [])[index] if camera_names and index < len(camera_names) else _camera_label(url), cell_width, cell_height)} "
@@ -254,12 +267,7 @@ def quad_pipeline(stream_urls: list[str], width: int = 1920, height: int = 1080,
             f"queue max-size-buffers=2 leaky=downstream ! cctv_selector_{index}.sink_1"
         )
     for index in range(len(stream_urls), 4):
-        branches.append(
-            "videotestsrc is-live=true pattern=black ! "
-            f"video/x-raw,width={cell_width},height={cell_height},pixel-aspect-ratio=1/1,framerate=5/1 ! "
-            'textoverlay text="No camera assigned" font-desc="Sans 16" halignment=center valignment=center ! '
-            f"queue max-size-buffers=2 leaky=downstream ! compositor.sink_{index}"
-        )
+        branches.append(empty_tile.format(index=index))
     positions = " ".join(
         f"sink_{i}::xpos={(i % 2) * cell_width} sink_{i}::ypos={(i // 2) * cell_height}"
         for i in range(4)
