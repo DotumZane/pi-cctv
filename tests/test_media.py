@@ -89,8 +89,9 @@ class MediaTests(unittest.TestCase):
         self.assertIn("draw-outline=false", slate)
         self.assertIn("! cctv_selector_0.sink_0", slate)
         quad = quad_pipeline(["rtsp://media:8554/cam-1"])
-        self.assertIn("width=960,height=540,pixel-aspect-ratio=1/1,framerate=5/1 ! cctv_saver_0.sink_0", quad)
-        self.assertIn("pattern=black ! video/x-raw,format=I420,width=960,height=540,pixel-aspect-ratio=1/1,framerate=5/1 ! cctv_saver_0.sink_1", quad)
+        # 2x2 slates run at the 2x2 rate so the compositor never waits on a 5 fps tile.
+        self.assertIn("width=960,height=540,pixel-aspect-ratio=1/1,framerate=30/1 ! cctv_saver_0.sink_0", quad)
+        self.assertIn("pattern=black ! video/x-raw,format=I420,width=960,height=540,pixel-aspect-ratio=1/1,framerate=30/1 ! cctv_saver_0.sink_1", quad)
 
     def test_idle_monitor_has_neutral_slate_and_preview(self):
         command = idle_monitor_pipeline(preview_id="monitor-1", connector_id="42", width=1024, height=768)
