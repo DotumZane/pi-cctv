@@ -262,8 +262,11 @@ def quad_pipeline(stream_urls: list[str | None], width: int = 1920, height: int 
     scaling = (f"aspectratiocrop aspect-ratio={cell_width}/{cell_height} ! videoscale add-borders=false"
                if scale_mode == "fill" else "videoscale add-borders=true")
     empty_tile = (
+        # At the 2x2's rate: the compositor waits for every tile, so a 5 fps
+        # empty tile made the camera tiles beside it arrive in bursts of about
+        # six frames every 200 ms (3 cameras in a 2x2 looked choppier than 4).
         "videotestsrc is-live=true pattern=black ! "
-        f"video/x-raw,width={cell_width},height={cell_height},pixel-aspect-ratio=1/1,framerate=5/1 ! "
+        f"video/x-raw,width={cell_width},height={cell_height},pixel-aspect-ratio=1/1,framerate={QUAD_FPS}/1 ! "
         'textoverlay text="No camera assigned" font-desc="Sans 16" halignment=center valignment=center ! '
         "queue max-size-buffers=2 leaky=downstream ! compositor.sink_{index}"
     )

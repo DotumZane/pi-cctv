@@ -132,6 +132,8 @@ class MediaTests(unittest.TestCase):
         self.assertIn("input-selector name=cctv_selector_3 sync-streams=false ! compositor.sink_3", command)
         self.assertNotIn("cctv_selector_0", command)
         self.assertEqual(command.count('text="No camera assigned"'), 3)
+        # Empty tiles run at the 2x2's rate so the camera tiles beside them stay smooth.
+        self.assertEqual(command.count('pixel-aspect-ratio=1/1,framerate=30/1 ! textoverlay text="No camera assigned"'), 3)
         self.assertIn("! compositor.sink_0", command)
         self.assertIn('"Saw — Camera offline"', command)
         with self.assertRaises(ValueError):
