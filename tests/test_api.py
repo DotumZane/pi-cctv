@@ -153,6 +153,45 @@ class ApiTests(unittest.TestCase):
         status, assignment = self.call("GET", "/api/monitors/mon-1/assignment", token=device_token)
         self.assertEqual(assignment["camera_sources"], {"cam-backup": "192.0.2.20"})
 
+    def test_monitor_change_wait_answers_as_soon_as_its_layout_changes(self):
+        self.httpd.store.register({"id": "cam-1", "kind": "camera", "name": "Saw"})
+        self.httpd.store.register({"id": "mon-1", "kind": "monitor", "name": "Monitor"})
+        self.httpd.store.create_user("admin", "correct-horse-battery")
+        device_token = "monitor-change-token"
+        self.httpd.store.db.execute("UPDATE devices SET token_hash=? WHERE id=?",
+                                    (self.httpd.store.hash_token(device_token), "mon-1"))
+        self.httpd.store.db.commit()
+        self.assertEqual(self.call("GET", "/api/devices/mon-1/changes?wait=1")[0], 401)
+        # An unknown version (first call, or one from before a restart) answers at once.
+        status, first = self.call("GET", "/api/devices/mon-1/changes?wait=5", token=device_token)
+        self.assertEqual(status, 200)
+        started = time.monotonic()
+        status, same = self.call("GET", f"/api/devices/mon-1/changes?since={first['version']}&wait=0.2", token=device_token)
+        self.assertEqual(same["version"], first["version"])
+        self.assertGreaterEqual(time.monotonic() - started, 0.15)
+
+        threading.Timer(0.2, self.httpd.store.set_assignment, ("mon-1", "2x2", ["cam-1"])).start()
+        started = time.monotonic()
+        status, changed = self.call("GET", f"/api/devices/mon-1/changes?since={first['version']}&wait=10", token=device_token)
+        self.assertEqual(status, 200)
+        self.assertNotEqual(changed["version"], first["version"])
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_device_changes_reach_the_right_devices(self):
+        store = self.httpd.store
+        store.register({"id": "cam-1", "kind": "camera", "name": "Saw"})
+        store.register({"id": "mon-1", "kind": "monitor", "name": "Monitor"})
+        camera, monitor = store.device_change_version("cam-1"), store.device_change_version("mon-1")
+        store.update_settings("cam-1", {"fps": 25})
+        self.assertNotEqual(store.device_change_version("cam-1"), camera)
+        self.assertEqual(store.device_change_version("mon-1"), monitor)
+        store.queue_command("mon-1", "restart_media")
+        self.assertNotEqual(store.device_change_version("mon-1"), monitor)
+        monitor = store.device_change_version("mon-1")
+        # Camera names are drawn on monitors, so a rename wakes them too.
+        store.update_profile("cam-1", "Edger", "")
+        self.assertNotEqual(store.device_change_version("mon-1"), monitor)
+
     def test_admin_can_update_device_name_and_location_without_overwriting_metadata(self):
         self.httpd.store.create_user("admin", "correct-horse-battery")
         token = self.httpd.store.create_session("admin")

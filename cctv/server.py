@@ -47,6 +47,8 @@ DEFAULT_NVR_SETTINGS = {
     "camera_schedules": {},
 }
 PLAYBACK_CACHE_LOCK = threading.Lock()
+# Longest a device's change wait is held open; under the 30 s TLS socket timeout.
+CHANGE_WAIT_SECONDS = 20.0
 RECORDING_DURATION_LOCK = threading.Lock()
 RECORDING_DURATION_CACHE: OrderedDict[tuple[str, int, int], float | None] = OrderedDict()
 def pi_software_package(host_update_dir: Path | str) -> tuple[dict | None, Path | None, str]:
@@ -871,6 +873,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(image)))
             self.end_headers()
             self.wfile.write(image)
+            return
+        changes_match = re.fullmatch(r"/api/devices/([^/]+)/changes", parsed.path)
+        if changes_match:
+            # Long poll: a device holds this open and is answered as soon as a
+            # dashboard change concerns it, instead of on its next periodic check.
+            device_id = changes_match.group(1)
+            if not self.require_device_auth(device_id):
+                return
+            params = parse_qs(parsed.query)
+            since = params.get("since", [""])[0][:64]
+            try:
+                wait = min(CHANGE_WAIT_SECONDS, max(0.0, float(params.get("wait", [CHANGE_WAIT_SECONDS])[0])))
+            except ValueError:
+                wait = CHANGE_WAIT_SECONDS
+            self.send_json({"version": self.store.wait_for_device_change(device_id, since, wait)})
             return
         if parsed.path.startswith("/api/devices/"):
             device_id = parsed.path.split("/")[3]

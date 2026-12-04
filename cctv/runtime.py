@@ -9,6 +9,7 @@ import fcntl
 import subprocess
 from . import __agent_version__
 import time
+import urllib.error
 import urllib.request
 import urllib.parse
 import os
@@ -34,6 +35,9 @@ from . import apt_cache, diagnostics, time_sync
 LOCAL_DISCOVERY_PORT = 37981
 LOCAL_DISCOVERY_REQUEST = "PI-CCTV-DISCOVER-1"
 CAMERA_PROBE_INTERVAL = 30.0
+# The dashboard holds a change wait open for up to 20 s; allow for a slow reply.
+CHANGE_WAIT_SECONDS = 20
+CHANGE_WAIT_TIMEOUT = CHANGE_WAIT_SECONDS + 10
 _camera_probe_at = 0.0
 _camera_probe_result: bool | None = None
 
@@ -633,6 +637,9 @@ class DeviceRuntime:
         self.pending_log_export: dict | None = None
         self.network_rollback_path = Path("/var/lib/pi-cctv/network-rollback.json")
         self.network_rollback_timer: threading.Timer | None = None
+        # Set when the dashboard reports a change for this device, so the
+        # main loop runs now instead of after its normal pause.
+        self.wake = threading.Event()
 
     def _run_nmcli(self, args: list[str], timeout: int = 15) -> subprocess.CompletedProcess:
         return subprocess.run(["nmcli", *args], capture_output=True, text=True, timeout=timeout, check=False)
@@ -1437,6 +1444,34 @@ class DeviceRuntime:
                 print(f"Monitor preview upload failed: {exc}; retrying", flush=True)
             stop.wait(2)
 
+    def watch_changes_once(self, since: str | None) -> tuple[str | None, float]:
+        """Wait on the dashboard for a change; return the new version and any pause before the next wait."""
+        query = urllib.parse.urlencode({"since": since or "", "wait": CHANGE_WAIT_SECONDS})
+        try:
+            reply = http_json(f"{self.server}/api/devices/{self.device_id}/changes?{query}",
+                              token=self.token, timeout=CHANGE_WAIT_TIMEOUT)
+        except urllib.error.HTTPError as exc:
+            # A dashboard from before this feature has no change endpoint;
+            # the normal periodic check still picks up every change.
+            return since, 300.0 if exc.code == 404 else 10.0
+        except Exception:
+            return since, 5.0
+        version = str(reply.get("version", ""))[:64]
+        if since is not None and version and version != since:
+            self.wake.set()
+        return version or since, 0.0
+
+    def _change_watch_loop(self, stop: threading.Event) -> None:
+        since: str | None = None
+        while not stop.is_set():
+            try:
+                since, pause = self.watch_changes_once(since)
+            except Exception as exc:  # noqa: BLE001 - the periodic check still runs
+                print(f"Dashboard change wait failed: {exc}; retrying", flush=True)
+                pause = 10.0
+            if pause:
+                stop.wait(pause)
+
     def run(self, enroll: bool = True) -> None:
         if self.network_rollback_path.exists():
             try:
@@ -1463,6 +1498,7 @@ class DeviceRuntime:
             if self.role == "monitor":
                 preview_thread = threading.Thread(target=self._monitor_preview_loop, args=(preview_stop,), daemon=True)
                 preview_thread.start()
+            threading.Thread(target=self._change_watch_loop, args=(preview_stop,), daemon=True).start()
             try:
                 start_monitor_splash_setup(self.role)
             except (OSError, subprocess.SubprocessError) as exc:
@@ -1492,7 +1528,9 @@ class DeviceRuntime:
                         task()
                     except Exception as exc:
                         print(f"{task.__name__} failed: {exc}; retrying", flush=True)
-                time.sleep(self.heartbeat_interval)
+                # A dashboard change sets wake, so it is applied at once.
+                self.wake.wait(self.heartbeat_interval)
+                self.wake.clear()
         finally:
             preview_stop.set()
             if preview_thread is not None:

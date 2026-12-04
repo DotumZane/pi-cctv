@@ -41,6 +41,11 @@ class Store:
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        # Devices hold a "wait for changes" request open so a dashboard change
+        # reaches them at once instead of on their next periodic check.
+        self._changes = threading.Condition()
+        self._change_counts: dict[str, int] = {}
+        self._change_epoch = secrets.token_hex(4)
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
@@ -481,6 +486,11 @@ class Store:
             (name, location, device_id),
         )
         self.db.commit()
+        if cursor.rowcount:
+            # Monitors draw camera names on screen, so a rename wakes them too.
+            for monitor in self.db.execute("SELECT id FROM devices WHERE kind='monitor'").fetchall():
+                self.notify_device(monitor["id"])
+            self.notify_device(device_id)
         return self.device(device_id) if cursor.rowcount else None
 
     @serialized
@@ -608,7 +618,30 @@ class Store:
         metadata["settings"] = settings
         self.db.execute("UPDATE devices SET metadata=? WHERE id=?", (json.dumps(metadata), device_id))
         self.db.commit()
+        self.notify_device(device_id)
         return self.device(device_id)
+
+    def notify_device(self, device_id: str) -> None:
+        """Wake any open change wait for this device."""
+        with self._changes:
+            self._change_counts[device_id] = self._change_counts.get(device_id, 0) + 1
+            self._changes.notify_all()
+
+    def device_change_version(self, device_id: str) -> str:
+        with self._changes:
+            return f"{self._change_epoch}-{self._change_counts.get(device_id, 0)}"
+
+    def wait_for_device_change(self, device_id: str, since: str, timeout: float) -> str:
+        """Return this device's change version once it differs from ``since``, or at timeout.
+
+        The version carries a per-start epoch, so a device whose last version
+        came from before a server restart is answered at once.
+        """
+        with self._changes:
+            def current() -> str:
+                return f"{self._change_epoch}-{self._change_counts.get(device_id, 0)}"
+            self._changes.wait_for(lambda: current() != since, timeout=max(0.0, timeout))
+            return current()
 
     @serialized
     def assignment(self, monitor_id: str) -> dict[str, Any] | None:
@@ -625,6 +658,7 @@ class Store:
             (monitor_id, layout, __import__("json").dumps(cameras), __import__("json").dumps(outputs or []), updated),
         )
         self.db.commit()
+        self.notify_device(monitor_id)
         return self.assignment(monitor_id)  # type: ignore[return-value]
 
     @serialized
@@ -651,6 +685,7 @@ class Store:
             (device_id, command, json.dumps(payload or {}), now()),
         )
         self.db.commit()
+        self.notify_device(device_id)
         return dict(self.db.execute("SELECT * FROM device_commands WHERE id = ?", (cursor.lastrowid,)).fetchone())
 
     @serialized

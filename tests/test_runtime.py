@@ -14,6 +14,30 @@ from cctv.runtime import DeviceRuntime, _monitor_output_size, apply_monitor_sche
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_dashboard_change_wakes_the_agent_loop_at_once(self):
+        runtime = DeviceRuntime("monitor", "mon-1", "Monitor", "", "http://server", "media", token="token")
+        with patch("cctv.runtime.http_json", return_value={"version": "a-0"}) as request:
+            # The first answer only learns the current version.
+            self.assertEqual(runtime.watch_changes_once(None), ("a-0", 0.0))
+            self.assertFalse(runtime.wake.is_set())
+            self.assertIn("/api/devices/mon-1/changes?since=&wait=20", request.call_args.args[0])
+            self.assertEqual(request.call_args.kwargs["token"], "token")
+            self.assertEqual(runtime.watch_changes_once("a-0"), ("a-0", 0.0))
+            self.assertFalse(runtime.wake.is_set())
+        with patch("cctv.runtime.http_json", return_value={"version": "a-1"}):
+            self.assertEqual(runtime.watch_changes_once("a-0"), ("a-1", 0.0))
+        self.assertTrue(runtime.wake.is_set())
+
+    def test_change_wait_backs_off_on_older_dashboards_and_outages(self):
+        import urllib.error
+        runtime = DeviceRuntime("monitor", "mon-1", "Monitor", "", "http://server", "media")
+        missing = urllib.error.HTTPError("http://server", 404, "Not Found", {}, None)
+        with patch("cctv.runtime.http_json", side_effect=missing):
+            self.assertEqual(runtime.watch_changes_once("a-0"), ("a-0", 300.0))
+        with patch("cctv.runtime.http_json", side_effect=OSError("unreachable")):
+            self.assertEqual(runtime.watch_changes_once("a-0"), ("a-0", 5.0))
+        self.assertFalse(runtime.wake.is_set())
+
     def test_camera_module_probe_reports_missing_sensor(self):
         import cctv.runtime as runtime_module
 

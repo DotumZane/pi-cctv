@@ -52,6 +52,28 @@ class SplashRecoveryTests(unittest.TestCase):
         player._on_rtp_pad(None, pad, 0)
         pad.link.assert_not_called()
 
+    def test_clean_camera_stream_end_reconnects_instead_of_quitting(self):
+        # A camera restarting after a settings change ends its stream cleanly.
+        # That end must not reach the display, or the whole player exits and
+        # the screen goes black before the logo and picture come back.
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.Gst = Mock()
+        player.GLib = Mock()
+        player.lock = threading.Lock()
+        player._restart_source = Mock()
+        player.cameras = {0: {"heading": "Saw", "restarting": False, "last_frame": 5.0}}
+        info = Mock()
+        info.get_event.return_value.type = player.Gst.EventType.EOS
+        self.assertEqual(player._on_camera_event(None, info, 0), player.Gst.PadProbeReturn.DROP)
+        player.GLib.idle_add.assert_called_once_with(player._on_camera_ended, 0)
+        self.assertFalse(player._on_camera_ended(0))
+        player._restart_source.assert_called_once_with(0)
+        self.assertIsNone(player.cameras[0]["last_frame"])
+
+        other = Mock()
+        other.get_event.return_value.type = player.Gst.EventType.CAPS
+        self.assertEqual(player._on_camera_event(None, other, 0), player.Gst.PadProbeReturn.OK)
+
     def test_not_linked_error_retries_source_before_rebuilding(self):
         player = MonitorPlayer.__new__(MonitorPlayer)
         player.Gst = Mock()

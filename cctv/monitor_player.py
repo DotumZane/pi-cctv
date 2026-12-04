@@ -213,6 +213,9 @@ class MonitorPlayer:
             self.cameras[0]["offline"].set_property("text", "")
         for index, camera in self.cameras.items():
             camera["source"].connect("pad-added", self._on_rtp_pad, index)
+            depay_sink = camera["depay"].get_static_pad("sink") if camera["depay"] is not None else None
+            if depay_sink is not None:
+                depay_sink.add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, self._on_camera_event, index)
         tee = self.pipeline.get_by_name("monitor_out")
         if tee:
             sink_pad = tee.get_static_pad("sink")
@@ -463,6 +466,31 @@ class MonitorPlayer:
             print(f"Camera {camera['heading']} stream reattached", flush=True)
         else:
             print(f"Camera {camera['heading']} stream could not be reattached", flush=True)
+
+    def _on_camera_event(self, _pad, info, index):
+        # A camera that restarts its stream (for example after a settings
+        # change) ends it cleanly. Left alone, that end-of-stream reaches the
+        # display and the whole player exits, blanking the screen. Treat it as
+        # a dropout instead: keep the slate up and reconnect this camera.
+        event = info.get_event()
+        if event is None or event.type != self.Gst.EventType.EOS:
+            return self.Gst.PadProbeReturn.OK
+        self.GLib.idle_add(self._on_camera_ended, index)
+        return self.Gst.PadProbeReturn.DROP
+
+    def _on_camera_ended(self, index: int) -> bool:
+        camera = self.cameras.get(index)
+        if camera is None:
+            return False
+        try:
+            print(f"Camera {camera['heading']} stream ended; waiting for it to return", flush=True)
+            with self.lock:
+                camera["last_frame"] = None
+            if not camera["restarting"]:
+                self._restart_source(index)
+        except Exception as error:  # noqa: BLE001 - an idle callback must not stop the player
+            self._log_once(f"ended:{index}", f"Could not reconnect {camera['heading']} after stream end: {error}")
+        return False
 
     def _on_rtp_buffer(self, _pad, info):
         buffer = info.get_buffer()
