@@ -177,7 +177,8 @@ class MonitorPlayer:
                 continue
             live = self.pipeline.get_by_name(f"cctv_live_{index}")
             offline = self.pipeline.get_by_name(f"cctv_offline_{index}")
-            source = self.pipeline.get_by_name(f"cctv_source_{index}")
+            owner = self._source_owner(index)
+            source = self.pipeline.get_by_name(f"cctv_source_{owner}")
             if live is None or offline is None or source is None:
                 raise RuntimeError(f"monitor camera branch {index} is incomplete")
             # strip() also cleans names from pipelines built before values used
@@ -188,7 +189,10 @@ class MonitorPlayer:
                 "heading": heading, "last_frame": None, "last_received": None,
                 "showing_live": False, "restarting": False, "last_retry_at": self.started_at,
                 "last_slate_text": None, "retry_count": 0, "healthy_since": None,
-                "depay": self.pipeline.get_by_name(f"cctv_depay_{index}"), "not_linked_errors": 0,
+                "depay": self.pipeline.get_by_name(f"cctv_depay_{owner}"), "not_linked_errors": 0,
+                # Tiles showing the same camera share one source; "owner" is the
+                # tile whose index names it.
+                "owner": owner,
                 "saver": self.pipeline.get_by_name(f"cctv_saver_{index}"), "saver_on": False,
                 "offline_since": self.started_at, "drift": None,
             }
@@ -213,6 +217,8 @@ class MonitorPlayer:
             self.splash_selector.set_property("active-pad", self.splash_selector.get_static_pad("sink_0"))
             self.cameras[0]["offline"].set_property("text", "")
         for index, camera in self.cameras.items():
+            if camera.get("owner", index) != index:
+                continue  # a shared source is watched once, by its owner tile
             camera["source"].connect("pad-added", self._on_rtp_pad, index)
             depay_sink = camera["depay"].get_static_pad("sink") if camera["depay"] is not None else None
             if depay_sink is not None:
@@ -231,6 +237,17 @@ class MonitorPlayer:
         GLib.timeout_add(SAVER_TICK_MS, self._drift_slates)
         if self.splash_selector is not None and not fallback and not self.slate_splash:
             GLib.timeout_add(250, self._hide_splash)
+
+    def _source_owner(self, index: int) -> int:
+        """Index of the tile whose source feeds tile ``index`` (itself unless shared)."""
+        for owner in range(MAX_CAMERA_BRANCHES):
+            if self.pipeline.get_by_name(f"cctv_tile_{index}_from_{owner}") is not None:
+                return owner
+        return index
+
+    def _tiles_sharing(self, index: int) -> list[int]:
+        owner = self.cameras[index].get("owner", index)
+        return [tile for tile, camera in self.cameras.items() if camera.get("owner", tile) == owner]
 
     def _hide_splash(self) -> bool:
         if self.splash_selector is None or time.monotonic() < self.splash_until:
@@ -404,11 +421,13 @@ class MonitorPlayer:
 
     def _restart_source(self, index: int) -> None:
         camera = self.cameras[index]
-        camera["restarting"] = True
-        camera["last_retry_at"] = time.monotonic()
-        self._show_offline(index)
+        # Every tile fed by this source goes to its slate and waits together.
+        for tile in self._tiles_sharing(index):
+            self.cameras[tile]["restarting"] = True
+            self.cameras[tile]["last_retry_at"] = time.monotonic()
+            self.cameras[tile]["healthy_since"] = None
+            self._show_offline(tile)
         camera["source"].set_state(self.Gst.State.NULL)
-        camera["healthy_since"] = None
         camera["retry_count"] = camera.get("retry_count", 0) + 1
         delay_ms = min(self.reconnect_seconds * 1000, 250 * (2 ** min(camera["retry_count"] - 1, 8)))
         print(f"Reconnecting camera {camera['heading']} in {delay_ms} ms", flush=True)
@@ -416,11 +435,14 @@ class MonitorPlayer:
 
     def _resume_source(self, index: int) -> bool:
         camera = self.cameras[index]
+        tiles = self._tiles_sharing(index)
         with self.lock:
-            camera["last_frame"] = None
+            for tile in tiles:
+                self.cameras[tile]["last_frame"] = None
         camera["source"].set_state(self.Gst.State.PLAYING)
-        camera["last_retry_at"] = time.monotonic()
-        camera["restarting"] = False
+        for tile in tiles:
+            self.cameras[tile]["last_retry_at"] = time.monotonic()
+            self.cameras[tile]["restarting"] = False
         return False
 
     def _find_elements(self, factory: str) -> list:
@@ -486,7 +508,8 @@ class MonitorPlayer:
         try:
             print(f"Camera {camera['heading']} stream ended; waiting for it to return", flush=True)
             with self.lock:
-                camera["last_frame"] = None
+                for tile in self._tiles_sharing(index):
+                    self.cameras[tile]["last_frame"] = None
             if not camera["restarting"]:
                 self._restart_source(index)
         except Exception as error:  # noqa: BLE001 - an idle callback must not stop the player

@@ -134,11 +134,21 @@ class MediaTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             quad_pipeline([None, None])
 
+    def test_quad_decodes_a_camera_once_for_all_its_tiles(self):
+        # A Pi 4 cannot decode the same 1080p camera three times over.
+        command = quad_pipeline(["rtsp://m/a", "rtsp://m/b", "rtsp://m/a", "rtsp://m/a"], 1280, 720)
+        self.assertEqual(command.count("rtspsrc "), 2)
+        self.assertEqual(command.count("v4l2h264dec"), 2)
+        for tile in (0, 2, 3):
+            self.assertIn(f"cctv_fan_0. ! queue name=cctv_tile_{tile}_from_0 ", command)
+        self.assertIn("cctv_fan_1. ! queue name=cctv_tile_1_from_1 ", command)
+
     def test_quad_layout_uses_detected_output_dimensions(self):
         command = quad_pipeline(["rtsp://media:8554/cam-1", "rtsp://media:8554/cam-2"], width=1280, height=720)
         self.assertIn("sink_1::xpos=640 sink_1::ypos=0", command)
         self.assertIn("video/x-raw,format=I420,width=1280,height=720,pixel-aspect-ratio=1/1 ! textoverlay name=cctv_stats", command)
-        self.assertIn("video/x-raw,width=640,height=360,pixel-aspect-ratio=1/1 ! identity name=cctv_live_0", command)
+        self.assertIn("video/x-raw,width=640,height=360,pixel-aspect-ratio=1/1 ! tee name=cctv_fan_0", command)
+        self.assertIn("cctv_fan_0. ! queue name=cctv_tile_0_from_0 max-size-buffers=2 leaky=downstream ! identity name=cctv_live_0", command)
         self.assertIn("sink_3::xpos=640 sink_3::ypos=360", command)
         self.assertEqual(command.count('text="No camera assigned"'), 2)
 

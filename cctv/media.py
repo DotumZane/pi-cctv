@@ -254,17 +254,33 @@ def quad_pipeline(stream_urls: list[str | None], width: int = 1920, height: int 
         "queue max-size-buffers=2 leaky=downstream ! compositor.sink_{index}"
     )
     branches = []
+    # A camera shown in several tiles is opened and decoded once, then copied
+    # to each tile: a Pi 4 cannot decode the same 1080p camera three times.
+    # The first tile showing a camera owns its source (cctv_source_N); the
+    # other tiles' queues are named cctv_tile_<tile>_from_<owner>.
+    owners: dict[str, int] = {}
+    for index, url in enumerate(stream_urls):
+        if url and url not in owners:
+            owners[url] = index
     for index, url in enumerate(stream_urls):
         if not url:
             branches.append(empty_tile.format(index=index))
             continue
+        label = (camera_names or [])[index] if camera_names and index < len(camera_names) and camera_names[index] else _camera_label(url)
         branches.append(
             f"input-selector name=cctv_selector_{index} sync-streams=false ! compositor.sink_{index} "
-            f"{_offline_branch(index, (camera_names or [])[index] if camera_names and index < len(camera_names) else _camera_label(url), cell_width, cell_height)} "
-            f"rtspsrc name=cctv_source_{index} location={quote(url)} protocols=tcp latency={MONITOR_JITTER_MS} drop-on-latency=true ! "
-            f"rtph264depay name=cctv_depay_{index} ! h264parse ! v4l2h264dec ! videoconvert ! {scaling} ! "
-            f"video/x-raw,width={cell_width},height={cell_height},pixel-aspect-ratio=1/1 ! identity name=cctv_live_{index} ! "
-            f"queue max-size-buffers=2 leaky=downstream ! cctv_selector_{index}.sink_1"
+            f"{_offline_branch(index, label, cell_width, cell_height)}"
+        )
+        owner = owners[url]
+        branches.append(
+            f"cctv_fan_{owner}. ! queue name=cctv_tile_{index}_from_{owner} max-size-buffers=2 leaky=downstream ! "
+            f"identity name=cctv_live_{index} ! cctv_selector_{index}.sink_1"
+        )
+    for url, owner in owners.items():
+        branches.append(
+            f"rtspsrc name=cctv_source_{owner} location={quote(url)} protocols=tcp latency={MONITOR_JITTER_MS} drop-on-latency=true ! "
+            f"rtph264depay name=cctv_depay_{owner} ! h264parse ! v4l2h264dec ! videoconvert ! {scaling} ! "
+            f"video/x-raw,width={cell_width},height={cell_height},pixel-aspect-ratio=1/1 ! tee name=cctv_fan_{owner}"
         )
     for index in range(len(stream_urls), 4):
         branches.append(empty_tile.format(index=index))

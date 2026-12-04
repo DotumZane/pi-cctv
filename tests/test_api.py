@@ -199,6 +199,20 @@ class ApiTests(unittest.TestCase):
         self.httpd.store.delete_device("cam-2")
         self.assertEqual(json.loads(self.httpd.store.assignment("mon-1")["cameras"]), ["", "cam-1"])
 
+    def test_layout_save_restarts_the_display_once(self):
+        store = self.httpd.store
+        self.call("POST", "/api/devices", {"id": "cam-1", "kind": "camera", "name": "Saw"})
+        self.call("POST", "/api/devices", {"id": "mon-1", "kind": "monitor", "name": "Monitor"})
+        # An older Pi checks every few seconds and needs the forced restart.
+        store.heartbeat("mon-1", "192.0.2.9", json.dumps({"agent_version": "0.1.82"}))
+        self.call("PUT", "/api/monitors/mon-1/assignment", {"layout": "single", "cameras": ["cam-1"]})
+        self.assertTrue(store.pending_command("mon-1", "restart_media"))
+        store.consume_commands("mon-1")
+        # A current Pi rebuilds the display itself; a second restart would blank it again.
+        store.heartbeat("mon-1", "192.0.2.9", json.dumps({"agent_version": "0.1.85"}))
+        self.call("PUT", "/api/monitors/mon-1/assignment", {"layout": "2x2", "cameras": ["cam-1", "", "cam-1"]})
+        self.assertFalse(store.pending_command("mon-1", "restart_media"))
+
     def test_device_changes_reach_the_right_devices(self):
         store = self.httpd.store
         store.register({"id": "cam-1", "kind": "camera", "name": "Saw"})

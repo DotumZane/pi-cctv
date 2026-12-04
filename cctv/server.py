@@ -89,13 +89,28 @@ def fleet_agent_version(host_update_dir: Path | str) -> str:
     return __agent_version__
 
 
-def monitor_keeps_empty_tiles(monitor: dict | None) -> bool:
-    """True when the monitor's Pi agent can show a 2×2 camera in a later tile with earlier tiles empty."""
+def agent_at_least(device: dict | None, minimum: tuple[int, ...]) -> bool:
     try:
-        version = json.loads((monitor or {}).get("metadata") or "{}").get("agent_version", "")
-        return tuple(int(part) for part in version.split(".")) >= (0, 1, 84)
+        version = json.loads((device or {}).get("metadata") or "{}").get("agent_version", "")
+        return tuple(int(part) for part in version.split(".")) >= minimum
     except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
         return False
+
+
+def monitor_keeps_empty_tiles(monitor: dict | None) -> bool:
+    """True when the monitor's Pi agent can show a 2×2 camera in a later tile with earlier tiles empty."""
+    return agent_at_least(monitor, (0, 1, 84))
+
+
+def queue_monitor_refresh(store: Store, monitor: dict | None, monitor_id: str) -> None:
+    """Ask an older monitor Pi to restart its display after a dashboard change.
+
+    From agent 0.1.83 the Pi is woken at once and rebuilds its display only
+    when the picture actually changes; a forced restart on top of that blanked
+    the screen a second time a few seconds later.
+    """
+    if not agent_at_least(monitor, (0, 1, 83)):
+        store.queue_command(monitor_id, "restart_media")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2154,7 +2169,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "invalid monitor settings"}, HTTPStatus.BAD_REQUEST)
             else:
                 device = self.store.update_settings(monitor_id, settings)
-                self.store.queue_command(monitor_id, "restart_media")
+                queue_monitor_refresh(self.store, monitor, monitor_id)
                 self.store.audit("monitor.settings", monitor_id, self.client_address[0], settings)
                 self.send_json(device)
             return
@@ -2195,7 +2210,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "invalid camera assignment"}, HTTPStatus.BAD_REQUEST)
             else:
                 assignment = self.store.set_assignment(monitor_id, payload["layout"], cameras, outputs)
-                self.store.queue_command(monitor_id, "restart_media")
+                queue_monitor_refresh(self.store, monitor, monitor_id)
                 self.store.audit("monitor.assignment", monitor_id, self.client_address[0], {"layout": payload["layout"], "cameras": cameras, "outputs": outputs})
                 self.send_json(assignment)
             return
