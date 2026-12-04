@@ -556,11 +556,13 @@ class MonitorPlayer:
         return False
 
     def _fall_back_from_tile_stream(self, camera: dict) -> None:
-        """Switch a 2x2 tile to the camera's full stream if its small tile stream never starts."""
+        """Switch a 2x2 tile to the camera's full stream when its small tile stream keeps failing."""
         try:
             location = camera["source"].get_property("location") or ""
-            if (location.endswith("/tile") and not camera.get("source_delivered")
-                    and camera.get("retry_count", 0) >= TILE_FALLBACK_RETRIES):
+            # A tile stream that never starts, or that keeps failing after it
+            # worked (the camera Pi's copy stalling), is replaced by the
+            # camera's full stream, which the camera itself keeps publishing.
+            if location.endswith("/tile") and camera.get("retry_count", 0) >= TILE_FALLBACK_RETRIES:
                 camera["source"].set_property("location", location[:-len("/tile")])
                 if camera.get("main_location") == location:
                     camera["main_location"] = location[:-len("/tile")]

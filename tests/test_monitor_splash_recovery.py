@@ -85,11 +85,15 @@ class SplashRecoveryTests(unittest.TestCase):
         player._fall_back_from_tile_stream(camera)
         source.set_property.assert_called_once_with("location", "rtsp://192.0.2.1:8554/cam-1")
         self.assertEqual(camera["retry_count"], 0)
-        # A tile stream that has worked is kept through later dropouts.
+        # A tile stream that worked but keeps failing (the camera Pi's copy
+        # stalling) is replaced too, after the same number of failed retries.
         source.reset_mock()
-        camera.update(retry_count=5, source_delivered=True)
+        camera.update(retry_count=2, source_delivered=True)
         player._fall_back_from_tile_stream(camera)
         source.set_property.assert_not_called()
+        camera["retry_count"] = 3
+        player._fall_back_from_tile_stream(camera)
+        source.set_property.assert_called_once_with("location", "rtsp://192.0.2.1:8554/cam-1")
 
     def test_tile_without_video_switches_to_the_fallback_camera_and_back(self):
         player = MonitorPlayer.__new__(MonitorPlayer)

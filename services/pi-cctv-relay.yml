@@ -24,7 +24,9 @@ paths:
     source: publisher
     runOnDemand: /bin/sh /opt/pi-cctv/scripts/pi-cctv-tile-stream.sh
     runOnDemandRestart: yes
-    runOnDemandStartTimeout: 10s
+    # Starting the decoder and encoder on the camera Pi can take over 10 s; a
+    # shorter timeout killed each restart just before it began publishing.
+    runOnDemandStartTimeout: 30s
     runOnDemandCloseAfter: 10s
   all:
     source: publisher
