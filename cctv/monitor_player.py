@@ -30,6 +30,12 @@ FALLBACK_AFTER_SECONDS = 5.0
 # many answers in a row it needs before switching back to it.
 MAIN_CHECK_SECONDS = 3.0
 MAIN_CHECKS_TO_RETURN = 2
+# A camera whose stream is still published may just be slow to show its first
+# picture (decoder start, first keyframe); give it this long before falling back.
+FALLBACK_WHEN_PUBLISHED_SECONDS = 30.0
+# Stopping a camera's stream runs off the main loop; if it has not finished in
+# this long the decoder is wedged and the player restarts.
+SOURCE_STOP_TIMEOUT = 4.0
 RECONNECT_AFTER_SECONDS = 8.0
 # The player restarts itself if the display has not been playing this long,
 # or if its main loop stops answering for this long.
@@ -487,14 +493,42 @@ class MonitorPlayer:
             self.cameras[tile]["last_retry_at"] = time.monotonic()
             self.cameras[tile]["healthy_since"] = None
             self._show_offline(tile)
-        self._stop_source(camera)
         camera["retry_count"] = camera.get("retry_count", 0) + 1
         delay_ms = min(self.reconnect_seconds * 1000, 250 * (2 ** min(camera["retry_count"] - 1, 8)))
         print(f"Reconnecting camera {camera['heading']} in {delay_ms} ms", flush=True)
-        self.GLib.timeout_add(delay_ms, self._resume_source, index)
+        self._stop_source(camera, lambda: self.GLib.timeout_add(delay_ms, self._resume_source, index))
 
-    def _stop_source(self, camera: dict) -> None:
-        camera["source"].set_state(self.Gst.State.NULL)
+    def _stop_source(self, camera: dict, then) -> None:
+        """Stop a camera's stream without blocking the main loop, then call ``then`` on it.
+
+        On the Pi, stopping a stream can wait forever on the hardware decoder
+        (seen when leaving the fallback camera). Done on the main loop, that
+        froze the slate and every other tile; here the main loop keeps running
+        and the player restarts itself if the stop never finishes.
+        """
+        if camera.get("stopping"):
+            return
+        camera["stopping"] = True
+        done = threading.Event()
+
+        def stop() -> None:
+            camera["source"].set_state(self.Gst.State.NULL)
+            done.set()
+
+        threading.Thread(target=stop, daemon=True).start()
+        started = time.monotonic()
+
+        def wait() -> bool:
+            if done.is_set():
+                camera["stopping"] = False
+                then()
+                return False
+            if time.monotonic() - started > SOURCE_STOP_TIMEOUT:
+                print(f"Camera {camera['heading']} stream did not stop; restarting the player", flush=True)
+                os._exit(3)
+            return True
+
+        self.GLib.timeout_add(50, wait)
 
     def _start_source(self, camera: dict) -> None:
         # Camera sources are locked out of the pipeline's own state changes
@@ -544,8 +578,11 @@ class MonitorPlayer:
         # must not wait for "restarting" to clear; the switch replaces them.
         if camera["showing_live"] or self._holding_splash():
             return
-        if now - camera.get("offline_since", self.started_at) < FALLBACK_AFTER_SECONDS:
+        waited = now - camera.get("offline_since", self.started_at)
+        if waited < FALLBACK_AFTER_SECONDS:
             return
+        if camera.get("main_published") and waited < FALLBACK_WHEN_PUBLISHED_SECONDS:
+            return  # its camera is up and only slow to start; switching would interrupt it
         camera["on_fallback"] = True
         camera["main_checks"] = 0
         print(f"Camera {camera['heading']} has no video; showing the fallback camera", flush=True)
@@ -568,6 +605,8 @@ class MonitorPlayer:
         camera["next_location"] = location
         camera["retry_count"] = 0
         camera["source_delivered"] = False
+        if camera.get("stopping"):
+            return  # the reconnect already under way picks up next_location
         self._restart_source(index)
 
     def _watch_main_cameras(self) -> None:
@@ -575,9 +614,13 @@ class MonitorPlayer:
         while True:
             time.sleep(MAIN_CHECK_SECONDS)
             for index, camera in list(self.cameras.items()):
+                if not camera.get("fallback_location"):
+                    continue
+                published = _stream_available(_stream_base(camera["main_location"]))
+                camera["main_published"] = published
                 if not camera.get("on_fallback"):
                     continue
-                if _stream_available(_stream_base(camera["main_location"])):
+                if published:
                     camera["main_checks"] = camera.get("main_checks", 0) + 1
                     if camera["main_checks"] == MAIN_CHECKS_TO_RETURN:
                         self.GLib.idle_add(self._return_to_main, index)
@@ -613,6 +656,10 @@ class MonitorPlayer:
         if structure.get_name() != "application/x-rtp" or structure.get_string("media") != "video":
             return
         pad.add_probe(self.Gst.PadProbeType.BUFFER, self._on_rtp_buffer)
+        camera = self.cameras.get(index) if index is not None else None
+        if camera is not None and _source is not None:
+            # Shows how long a camera takes from connecting to its first picture.
+            print(f"Camera {camera['heading']} connected to {_source.get_property('location')}", flush=True)
         # gst-launch links an RTSP source's video pad only the first time it
         # appears. After a camera reboot the reconnected source adds a new pad,
         # so link it here instead of restarting the player (which blanks the

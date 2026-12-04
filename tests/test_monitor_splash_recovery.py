@@ -248,12 +248,69 @@ class SplashRecoveryTests(unittest.TestCase):
         player.reconnect_seconds = 5
         player._show_offline = Mock()
         source = Mock()
+        player._stop_source = lambda camera, then: (camera["source"].set_state(None), then())
         player.cameras = {0: {"source": source, "heading": "Camera", "retry_count": 0}}
         for _ in range(7):
             player._restart_source(0)
         delays = [call.args[0] for call in player.GLib.timeout_add.call_args_list]
         self.assertEqual(delays, [250, 500, 1000, 2000, 4000, 5000, 5000])
         self.assertEqual(source.set_state.call_count, 7)
+
+    def test_stopping_a_stream_never_blocks_the_main_loop(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.Gst = Mock()
+        player.GLib = Mock()
+        release = threading.Event()
+        source = Mock()
+        source.set_state.side_effect = lambda _state: release.wait(5)
+        camera = {"source": source, "heading": "Saw"}
+        then = Mock()
+        player._stop_source(camera, then)  # returns although set_state is still blocked
+        wait = player.GLib.timeout_add.call_args.args[1]
+        self.assertTrue(wait())
+        then.assert_not_called()
+        player._stop_source(camera, then)  # a second stop while one runs is ignored
+        self.assertEqual(player.GLib.timeout_add.call_count, 1)
+        release.set()
+        for _ in range(100):
+            if not wait():
+                break
+            threading.Event().wait(0.01)
+        then.assert_called_once()
+        self.assertFalse(camera["stopping"])
+
+    def test_wedged_stream_stop_restarts_the_player(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.Gst = Mock()
+        player.GLib = Mock()
+        release = threading.Event()
+        source = Mock()
+        source.set_state.side_effect = lambda _state: release.wait(5)
+        player._stop_source({"source": source, "heading": "Saw"}, Mock())
+        wait = player.GLib.timeout_add.call_args.args[1]
+        try:
+            with patch("cctv.monitor_player.time.monotonic", return_value=1e12), \
+                    patch("cctv.monitor_player.os._exit", side_effect=SystemExit) as exit_:
+                with self.assertRaises(SystemExit):
+                    wait()
+            exit_.assert_called_once_with(3)
+        finally:
+            release.set()
+
+    def test_slow_camera_that_is_still_published_does_not_fall_back(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.GLib = Mock()
+        player.started_at = 0.0
+        player.slate_splash = False
+        player._restart_source = Mock()
+        camera = {"heading": "Saw", "showing_live": False, "restarting": False, "offline_since": 100.0,
+                  "main_location": "rtsp://192.0.2.1:8554/saw", "main_published": True,
+                  "fallback_location": "rtsp://192.0.2.9:8554/backup", "on_fallback": False}
+        player.cameras = {0: camera}
+        player._maybe_use_fallback(0, 120.0)
+        self.assertFalse(camera["on_fallback"])
+        player._maybe_use_fallback(0, 131.0)
+        self.assertTrue(camera["on_fallback"])
 
     def test_stable_video_resets_retry_backoff(self):
         player = MonitorPlayer.__new__(MonitorPlayer)
