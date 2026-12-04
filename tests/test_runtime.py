@@ -432,7 +432,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.media_retry_seconds, 17)
         apply_blanking.assert_called_once_with(False)
 
-    def test_monitor_routes_offline_camera_to_available_fallback(self):
+    def test_monitor_player_gets_the_fallback_camera_to_switch_to_itself(self):
         runtime = DeviceRuntime("monitor", "mon-1", "Monitor", "", "http://server", "media")
         device = {"metadata": '{"settings":{"fallback_camera":"cam-backup"}}'}
         assignment = {
@@ -443,8 +443,10 @@ class RuntimeTests(unittest.TestCase):
                 patch("cctv.runtime.connected_displays", return_value=[]), \
                 patch.object(runtime, "apply_monitor_blanking"):
             command = runtime.desired_command()[0]
-        self.assertIn("rtsp://media:8554/cam-backup", command)
-        self.assertNotIn("rtsp://media:8554/cam-primary", command)
+        # The player switches the tile itself when cam-primary has no video, so
+        # the layout stays the same and the display is not rebuilt.
+        self.assertIn("--fallback-url rtsp://media:8554/cam-backup ", command)
+        self.assertIn("rtsp://media:8554/cam-primary", command)
 
     def test_monitor_retries_failed_pipeline_after_configured_delay(self):
         process = Mock()

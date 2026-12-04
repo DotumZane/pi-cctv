@@ -542,7 +542,8 @@ def commands_for_assignment(assignment: dict, media_server: str, settings: dict 
     return commands
 
 
-def managed_monitor_commands(commands: list[str], device_id: str, reconnect_seconds: int = 5) -> list[str]:
+def managed_monitor_commands(commands: list[str], device_id: str, reconnect_seconds: int = 5,
+                             fallback_url: str = "") -> list[str]:
     """Run monitor pipelines in the controllable GStreamer player process."""
     safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", device_id)[:80] or "monitor"
     control_file = f"/run/pi-cctv/monitor-stats-{safe_id}.json"
@@ -552,9 +553,10 @@ def managed_monitor_commands(commands: list[str], device_id: str, reconnect_seco
         if not command.startswith(prefix):
             raise ValueError("monitor pipeline must start with gst-launch-1.0 -e")
         pipeline = command[len(prefix):]
+        fallback = f" --fallback-url {quote(fallback_url)}" if fallback_url else ""
         wrapped.append(
             "python3 -m cctv.monitor_player --control-file "
-            f"{quote(control_file)} --reconnect-seconds {reconnect_seconds} --pipeline {quote(pipeline)}"
+            f"{quote(control_file)} --reconnect-seconds {reconnect_seconds}{fallback} --pipeline {quote(pipeline)}"
         )
     return wrapped
 
@@ -1275,25 +1277,12 @@ class DeviceRuntime:
                     print(f"Discovered assigned camera {camera_id} at {discovered}", flush=True)
             if changed:
                 self._cached_config(assignment=assignment)
-        offline_cameras = set(assignment.get("offline_cameras", [])) if assignment_online else set()
+        # The monitor player switches a tile to the fallback camera itself as
+        # soon as its camera's video stops, and back when it returns, without
+        # rebuilding the display. Waiting for the dashboard to call the camera
+        # offline took about 45 s and blanked the screen.
         fallback_camera = assignment.get("fallback_camera")
-        if fallback_camera and offline_cameras:
-            try:
-                assigned_cameras = json.loads(assignment.get("cameras", "[]"))
-                assignment["cameras"] = json.dumps([
-                    fallback_camera if camera_id in offline_cameras else camera_id
-                    for camera_id in assigned_cameras
-                ])
-                outputs = json.loads(assignment.get("outputs", "[]"))
-                for output in outputs:
-                    output["cameras"] = [
-                        fallback_camera if camera_id in offline_cameras else camera_id
-                        for camera_id in output.get("cameras", [])
-                    ]
-                assignment["outputs"] = json.dumps(outputs)
-                print(f"Using fallback camera {fallback_camera} for offline route(s)", flush=True)
-            except (TypeError, json.JSONDecodeError):
-                print("Could not apply monitor fallback camera to the current assignment", flush=True)
+        fallback_url = _camera_url(fallback_camera, assignment, self.media_server) if fallback_camera else ""
         displays = connected_displays()
         settings["display_modes"] = {
             str(display.get("connector_id", display.get("id"))): {
@@ -1304,7 +1293,7 @@ class DeviceRuntime:
         settings["display_mode"] = next(iter(settings["display_modes"].values()), None)
         return managed_monitor_commands(
             commands_for_assignment(assignment, self.media_server, settings), self.device_id,
-            self.media_retry_seconds,
+            self.media_retry_seconds, fallback_url,
         )
 
     def reconcile_media(self) -> None:

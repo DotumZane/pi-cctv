@@ -219,11 +219,13 @@ class VirtualCamera(threading.Thread):
     def _stop_publisher(self) -> None:
         for process in (self.forwarder, self.publisher):
             if process is not None and process.poll() is None:
-                os.killpg(process.pid, signal.SIGINT)
                 try:
+                    os.killpg(process.pid, signal.SIGINT)
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 def choose_server(url: str) -> dict:
@@ -292,8 +294,9 @@ def main() -> None:
         stop.set()
         for camera in cameras:
             camera.join(timeout=8)
-        os.killpg(relay.pid, signal.SIGTERM)
-        relay.wait(timeout=5)
+        if relay.poll() is None:
+            os.killpg(relay.pid, signal.SIGTERM)
+            relay.wait(timeout=5)
         shutil.rmtree(relay_dir, ignore_errors=True)
         print("Virtual cameras stopped", flush=True)
 

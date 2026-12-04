@@ -8,11 +8,13 @@ import json
 import random
 import shlex
 import signal
+import socket
 import subprocess
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 OVERLAY_SECONDS = 60
@@ -20,6 +22,13 @@ OFFLINE_AFTER_SECONDS = 3.0
 MAX_CAMERA_BRANCHES = 4
 # Reconnect attempts on a camera's small 2x2 tile stream before using its full stream.
 TILE_FALLBACK_RETRIES = 3
+# A tile with no video from its camera for this long shows the monitor's
+# fallback camera instead, until its own camera is sending video again.
+FALLBACK_AFTER_SECONDS = 5.0
+# How often the player checks whether a camera on fallback is back, and how
+# many answers in a row it needs before switching back to it.
+MAIN_CHECK_SECONDS = 3.0
+MAIN_CHECKS_TO_RETURN = 2
 RECONNECT_AFTER_SECONDS = 8.0
 
 
@@ -121,6 +130,23 @@ def _fallback_to_gst_launch(pipeline: str) -> int:
     return child.wait()
 
 
+def _stream_base(url: str) -> str:
+    """A camera's full stream address; its small 2x2 tile stream is <camera>/tile."""
+    return url[:-len("/tile")] if url.endswith("/tile") else url
+
+
+def _stream_available(url: str, timeout: float = 1.5) -> bool:
+    """Ask the camera relay whether a stream is being published (RTSP DESCRIBE), without playing it."""
+    try:
+        parts = urlsplit(url)
+        with socket.create_connection((parts.hostname, parts.port or 8554), timeout=timeout) as connection:
+            connection.settimeout(timeout)
+            connection.sendall(f"DESCRIBE {url} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n".encode())
+            return connection.recv(64).split(b"\r\n", 1)[0].endswith(b" 200 OK")
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 class MonitorPlayer:
     # A single-camera monitor's standby slate is the same RSG logo as the startup
     # splash, so startup shows that slate with its text held back instead of
@@ -128,7 +154,8 @@ class MonitorPlayer:
     slate_splash = False
     splash_until = 0.0
 
-    def __init__(self, pipeline_description: str, control_file: str, reconnect_seconds: int = 5) -> None:
+    def __init__(self, pipeline_description: str, control_file: str, reconnect_seconds: int = 5,
+                 fallback_url: str = "") -> None:
         import gi
 
         gi.require_version("Gst", "1.0")
@@ -218,6 +245,20 @@ class MonitorPlayer:
         if self.slate_splash:
             self.splash_selector.set_property("active-pad", self.splash_selector.get_static_pad("sink_0"))
             self.cameras[0]["offline"].set_property("text", "")
+        self.fallback_url = fallback_url
+        for index, camera in self.cameras.items():
+            if camera.get("owner", index) != index:
+                continue
+            main = camera["source"].get_property("location") or ""
+            camera["main_location"] = main
+            camera["on_fallback"] = False
+            camera["main_checks"] = 0
+            # A tile already showing the fallback camera has nothing to fall back to.
+            camera["fallback_location"] = (
+                fallback_url if fallback_url and _stream_base(fallback_url) != _stream_base(main) else ""
+            )
+        if any(camera.get("fallback_location") for camera in self.cameras.values()):
+            threading.Thread(target=self._watch_main_cameras, daemon=True).start()
         for index, camera in self.cameras.items():
             if camera.get("owner", index) != index:
                 continue  # a shared source is watched once, by its owner tile
@@ -415,6 +456,7 @@ class MonitorPlayer:
                     self._show_offline(index)
                 elif camera.get("healthy_since") is not None and now - camera["healthy_since"] >= 10:
                     camera["retry_count"] = 0
+                self._maybe_use_fallback(index, now)
                 retry_anchor = max(last_frame or 0, camera["last_retry_at"])
                 if not camera["restarting"] and now - retry_anchor > RECONNECT_AFTER_SECONDS:
                     self._restart_source(index)
@@ -442,7 +484,11 @@ class MonitorPlayer:
         with self.lock:
             for tile in tiles:
                 self.cameras[tile]["last_frame"] = None
-        self._fall_back_from_tile_stream(camera)
+        next_location = camera.pop("next_location", None)
+        if next_location:
+            camera["source"].set_property("location", next_location)
+        else:
+            self._fall_back_from_tile_stream(camera)
         camera["source"].set_state(self.Gst.State.PLAYING)
         for tile in tiles:
             self.cameras[tile]["last_retry_at"] = time.monotonic()
@@ -456,10 +502,61 @@ class MonitorPlayer:
             if (location.endswith("/tile") and not camera.get("source_delivered")
                     and camera.get("retry_count", 0) >= TILE_FALLBACK_RETRIES):
                 camera["source"].set_property("location", location[:-len("/tile")])
+                if camera.get("main_location") == location:
+                    camera["main_location"] = location[:-len("/tile")]
                 camera["retry_count"] = 0
                 print(f"Camera {camera['heading']} tile stream unavailable; using its full stream", flush=True)
         except Exception as error:  # noqa: BLE001 - never stop the reconnect
             self._log_once(f"tile:{camera.get('heading')}", f"Could not switch {camera.get('heading')} to its full stream: {error}")
+
+    def _maybe_use_fallback(self, index: int, now: float) -> None:
+        camera = self.cameras[index]
+        owner = self.cameras.get(camera.get("owner", index), camera)
+        if owner is not camera or not camera.get("fallback_location") or camera.get("on_fallback"):
+            return
+        # A dead camera is nearly always between reconnect attempts, so this
+        # must not wait for "restarting" to clear; the switch replaces them.
+        if camera["showing_live"] or self._holding_splash():
+            return
+        if now - camera.get("offline_since", self.started_at) < FALLBACK_AFTER_SECONDS:
+            return
+        camera["on_fallback"] = True
+        camera["main_checks"] = 0
+        print(f"Camera {camera['heading']} has no video; showing the fallback camera", flush=True)
+        self._switch_location(index, camera["fallback_location"])
+
+    def _return_to_main(self, index: int) -> bool:
+        camera = self.cameras.get(index)
+        try:
+            if camera and camera.get("on_fallback"):
+                camera["on_fallback"] = False
+                camera["main_checks"] = 0
+                print(f"Camera {camera['heading']} is back; leaving the fallback camera", flush=True)
+                self._switch_location(index, camera["main_location"])
+        except Exception as error:  # noqa: BLE001 - an idle callback must not stop the player
+            self._log_once(f"return:{index}", f"Could not switch back to {camera.get('heading')}: {error}")
+        return False
+
+    def _switch_location(self, index: int, location: str) -> None:
+        camera = self.cameras[index]
+        camera["next_location"] = location
+        camera["retry_count"] = 0
+        camera["source_delivered"] = False
+        self._restart_source(index)
+
+    def _watch_main_cameras(self) -> None:
+        """While a tile shows the fallback camera, check whether its own camera is sending video again."""
+        while True:
+            time.sleep(MAIN_CHECK_SECONDS)
+            for index, camera in list(self.cameras.items()):
+                if not camera.get("on_fallback"):
+                    continue
+                if _stream_available(_stream_base(camera["main_location"])):
+                    camera["main_checks"] = camera.get("main_checks", 0) + 1
+                    if camera["main_checks"] == MAIN_CHECKS_TO_RETURN:
+                        self.GLib.idle_add(self._return_to_main, index)
+                else:
+                    camera["main_checks"] = 0
 
     def _find_elements(self, factory: str) -> list:
         elements = []
@@ -650,9 +747,10 @@ def main() -> int:
     parser.add_argument("--pipeline", required=True, help="GStreamer launch description without gst-launch-1.0")
     parser.add_argument("--control-file", required=True, help="Agent-written file used to request the timed overlay")
     parser.add_argument("--reconnect-seconds", type=int, default=5)
+    parser.add_argument("--fallback-url", default="", help="camera shown in a tile whose own camera has no video")
     args = parser.parse_args()
     try:
-        player = MonitorPlayer(args.pipeline, args.control_file, args.reconnect_seconds)
+        player = MonitorPlayer(args.pipeline, args.control_file, args.reconnect_seconds, args.fallback_url)
     except (ImportError, ValueError):
         return _fallback_to_gst_launch(args.pipeline)
     return player.run()

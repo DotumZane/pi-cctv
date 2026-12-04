@@ -91,6 +91,35 @@ class SplashRecoveryTests(unittest.TestCase):
         player._fall_back_from_tile_stream(camera)
         source.set_property.assert_not_called()
 
+    def test_tile_without_video_switches_to_the_fallback_camera_and_back(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.GLib = Mock()
+        player.started_at = 0.0
+        player.slate_splash = False
+        player._restart_source = Mock()
+        camera = {"heading": "Saw", "showing_live": False, "restarting": True, "offline_since": 100.0,
+                  "main_location": "rtsp://192.0.2.1:8554/saw/tile",
+                  "fallback_location": "rtsp://192.0.2.9:8554/backup", "on_fallback": False}
+        player.cameras = {0: camera}
+        player._maybe_use_fallback(0, 104.0)
+        player._restart_source.assert_not_called()
+        # Mid-reconnect is normal for a dead camera; the switch still happens.
+        player._maybe_use_fallback(0, 105.0)
+        self.assertTrue(camera["on_fallback"])
+        self.assertEqual(camera["next_location"], "rtsp://192.0.2.9:8554/backup")
+        player._restart_source.assert_called_once_with(0)
+        player._maybe_use_fallback(0, 200.0)
+        player._restart_source.assert_called_once()
+
+        self.assertFalse(player._return_to_main(0))
+        self.assertFalse(camera["on_fallback"])
+        self.assertEqual(camera["next_location"], "rtsp://192.0.2.1:8554/saw/tile")
+
+    def test_tile_already_on_the_fallback_camera_has_no_fallback(self):
+        from cctv.monitor_player import _stream_base
+        self.assertEqual(_stream_base("rtsp://h:8554/cam/tile"), "rtsp://h:8554/cam")
+        self.assertEqual(_stream_base("rtsp://h:8554/cam"), "rtsp://h:8554/cam")
+
     def test_not_linked_error_retries_source_before_rebuilding(self):
         player = MonitorPlayer.__new__(MonitorPlayer)
         player.Gst = Mock()
