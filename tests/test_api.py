@@ -364,6 +364,20 @@ class ApiTests(unittest.TestCase):
         self.assertIn("server_log_history", json.loads(full["devices"][0]["metadata"]))
         self.assertEqual(self.call("GET", "/api/devices/cam-1/logs?history=7d")[1]["logs"], ["a log entry"])
 
+    def test_device_facing_replies_leave_out_the_saved_log_history(self):
+        # A Pi checks in and reads its settings every few seconds; the full
+        # record with 48 h of saved logs cost each Pi megabits a second.
+        self.call("POST", "/api/devices", {"id": "cam-1", "kind": "camera", "name": "Saw 1"})
+        self.call("PUT", "/api/cameras/cam-1/settings", {"width": 1280})
+        _, reply = self.call("POST", "/api/devices/cam-1/heartbeat", {"recent_logs": ["a log entry"]})
+        self.assertNotIn("server_log_history", json.loads(reply["metadata"]))
+        _, device = self.call("GET", "/api/devices/cam-1")
+        metadata = json.loads(device["metadata"])
+        self.assertNotIn("server_log_history", metadata)
+        self.assertEqual(metadata["settings"]["width"], 1280)
+        # The history is still kept for the dashboard's log views.
+        self.assertEqual(self.call("GET", "/api/devices/cam-1/logs?history=7d")[1]["logs"], ["a log entry"])
+
     def test_mutations_create_audit_entries(self):
         self.call("POST", "/api/devices", {"id": "cam-1", "kind": "camera", "name": "Saw 1"})
         status, entries = self.call("GET", "/api/audit")

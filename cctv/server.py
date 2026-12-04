@@ -80,6 +80,18 @@ def pi_software_package(host_update_dir: Path | str) -> tuple[dict | None, Path 
     return public, path, ""
 
 
+def without_log_history(device: dict) -> dict:
+    """A copy of a device record without its saved log history (kept for the dashboard's log views)."""
+    try:
+        metadata = json.loads(device.get("metadata") or "{}")
+    except (TypeError, ValueError):
+        return device
+    if not isinstance(metadata, dict) or "server_log_history" not in metadata:
+        return device
+    metadata.pop("server_log_history", None)
+    return {**device, "metadata": json.dumps(metadata)}
+
+
 def fleet_agent_version(host_update_dir: Path | str) -> str:
     """The agent version Pis update to: the server's own, or a newer Pi-only package's."""
     manifest, _path, _problem = pi_software_package(host_update_dir)
@@ -918,6 +930,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.require_device_auth(device_id):
                 return
             device = self.store.device(device_id)
+            if device and not self.session_user():
+                # A Pi reads this for its settings every few seconds; it never
+                # needs the saved log history, which can be over 1 MB.
+                device = without_log_history(device)
             self.send_json(device or {"error": "device not found"}, HTTPStatus.OK if device else HTTPStatus.NOT_FOUND)
             return
         if parsed.path == "/api/assignments":
@@ -1504,7 +1520,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.require_device_auth(device_id):
                     return
                 device = self.store.heartbeat(device_id, self.client_address[0], json.dumps(self.body()))
-                self.send_json(device or {"error": "device not found"}, HTTPStatus.OK if device else HTTPStatus.NOT_FOUND)
+                # Agents ignore this reply; sending the full record (with up to
+                # 48 h of saved log lines, over 1 MB) cost every Pi megabits a second.
+                self.send_json(without_log_history(device) if device else {"error": "device not found"},
+                               HTTPStatus.OK if device else HTTPStatus.NOT_FOUND)
                 return
             if parsed.path.startswith("/api/devices/") and parsed.path.endswith("/preview"):
                 device_id = unquote(parsed.path.split("/")[3])
