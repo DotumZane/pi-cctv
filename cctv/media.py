@@ -256,6 +256,7 @@ def idle_monitor_pipeline(preview_id: str = "default", connector_id: str | None 
 # input to negotiate, the 5 fps offline slates, and camera tiles then update
 # only every few seconds.
 QUAD_FPS = 30
+QUAD_TILE_WAIT_NS = 100_000_000
 
 
 def quad_pipeline(stream_urls: list[str | None], width: int = 1920, height: int = 1080, preview_id: str = "default",
@@ -276,6 +277,13 @@ def quad_pipeline(stream_urls: list[str | None], width: int = 1920, height: int 
     # Ask the decoder for I420, the 2x2 output's format, so the compositor does
     # not convert every camera frame; NV12 stays allowed if it cannot.
     decoded = "" if basic else "video/x-raw,format=(string){I420,NV12} ! "
+    # How long the compositor waits for tiles before drawing without one. On
+    # the Pi's GStreamer, a wait that ends with no tile holding a frame is
+    # taken as end of stream and stops the player; with 30 fps slates and only
+    # their 33 ms latency at startup (cameras not yet connected) that happened
+    # every time. 100 ms covers them; when every tile has a frame the
+    # compositor does not wait at all, so this adds no delay.
+    wait_for_tiles = "" if basic else f"min-upstream-latency={QUAD_TILE_WAIT_NS} "
     scaling = (f"aspectratiocrop aspect-ratio={cell_width}/{cell_height} ! videoscale add-borders=false"
                if scale_mode == "fill" else "videoscale add-borders=true")
     empty_tile = (
@@ -333,7 +341,7 @@ def quad_pipeline(stream_urls: list[str | None], width: int = 1920, height: int 
         + "monitor_out. ! queue max-size-buffers=2 leaky=downstream ! kmssink sync=false "
         + f"monitor_out. ! {_preview_branch(preview_id, preview_width, preview_height)} "
         + " ".join(branches)
-        + f" compositor name=compositor ignore-inactive-pads=true background=black {positions} ! video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1,framerate={QUAD_FPS}/1 ! "
+        + f" compositor name=compositor ignore-inactive-pads=true {wait_for_tiles}background=black {positions} ! video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1,framerate={QUAD_FPS}/1 ! "
         + camera_overlay
         + 'textoverlay name=cctv_stats text="" silent=true font-desc="Sans 12" '
         + "halignment=left valignment=top xpad=18 ypad=18 shaded-background=true ! cctv_splash_selector.sink_0 "

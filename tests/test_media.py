@@ -95,6 +95,7 @@ class MediaTests(unittest.TestCase):
         self.assertIn(f"videoconvert ! {tile} ! imagefreeze is-live=true ! {tile},framerate=30/1 ! cctv_saver_0.sink_0", quad)
         self.assertIn(f"pattern=black ! {tile},framerate=30/1 ! cctv_saver_0.sink_1", quad)
         self.assertIn("v4l2h264dec ! video/x-raw,format=(string){I420,NV12} ! videoconvert", quad)
+        self.assertIn("compositor name=compositor ignore-inactive-pads=true min-upstream-latency=100000000 ", quad)
         # The basic pipeline the agent falls back to keeps the 5 fps slates.
         basic = quad_pipeline(["rtsp://media:8554/cam-1"], basic=True)
         self.assertIn(f"{tile},framerate=5/1 ! cctv_saver_0.sink_0", basic)
