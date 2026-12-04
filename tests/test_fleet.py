@@ -186,6 +186,25 @@ class FleetOsUpdateTests(unittest.TestCase):
         finally:
             coordinator.stop()
 
+    def test_fleet_updates_skip_virtual_cameras(self):
+        # Virtual test cameras run on a computer and never install updates, so a
+        # fleet run waiting on one would never reach the real Pis after it.
+        self.store.pending_register("virtual-1", "Virtual 1", "192.0.2.6", {"agent_version": "0.1.3"})
+        self.store.adopt_pending("virtual-1", "camera", "Virtual 1", "")
+        self.store.heartbeat("virtual-1", "192.0.2.6", json.dumps({"agent_version": "0.1.3", "virtual": True}))
+        self.store.pending_register("virtual-2", "Virtual 2", "192.0.2.7", {"agent_version": "0.1.4"})
+        self.store.adopt_pending("virtual-2", "camera", "Virtual 2", "")
+        self.store.heartbeat("virtual-2", "192.0.2.7", json.dumps({"agent_version": "0.1.4", "virtual": True}))
+        agent = FleetAgentUpdateCoordinator(self.store, "0.1.5")
+        agent._launch = lambda: None
+        try:
+            job, _ = agent.start()
+            self.assertEqual([target["device_id"] for target in job["targets"]], ["cam-1"])
+        finally:
+            agent.stop()
+        job, _ = self.coordinator.start()
+        self.assertEqual([target["device_id"] for target in job["targets"]], ["cam-1"])
+
     def test_fleet_agent_and_os_jobs_share_the_same_serial_execution_lock(self):
         lock = threading.Lock()
         agent = FleetAgentUpdateCoordinator(self.store, "0.1.5", execution_lock=lock)

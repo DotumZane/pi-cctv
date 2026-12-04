@@ -15,6 +15,14 @@ FLEET_OS_UPDATE_KEY = "fleet_os_update"
 FLEET_AGENT_UPDATE_KEY = "fleet_agent_update"
 
 
+def is_virtual_device(device: dict) -> bool:
+    """Virtual test cameras (cctv.virtual_cameras) run on a computer, not a Pi; they cannot install updates."""
+    try:
+        return bool(json.loads(device.get("metadata") or "{}").get("virtual"))
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
 def agent_needs_update(version: str, target: str) -> bool:
     """Only update older or unreported agents; never downgrade a newer Pi."""
     def parts(value):
@@ -70,7 +78,7 @@ class FleetOsUpdateCoordinator:
             target_version = _resolve(self.agent_version)
             targets = []
             for device in self.store.devices():
-                if device.get("status") != "online":
+                if device.get("status") != "online" or is_virtual_device(device):
                     continue
                 try:
                     metadata = json.loads(device.get("metadata", "{}"))
@@ -275,7 +283,7 @@ class FleetAgentUpdateCoordinator:
     def _select_targets(self, target_version: str) -> list[dict]:
         targets = []
         for device in self.store.devices():
-            if device.get("status") != "online":
+            if device.get("status") != "online" or is_virtual_device(device):
                 continue
             try:
                 version = json.loads(device.get("metadata", "{}")).get("agent_version", "")
