@@ -117,7 +117,9 @@ class SplashRecoveryTests(unittest.TestCase):
 
         self.assertFalse(player._return_to_main(0))
         self.assertFalse(camera["on_fallback"])
-        self.assertEqual(camera["next_location"], "rtsp://192.0.2.1:8554/saw/tile")
+        # Back to the camera's full stream at once; its tile copy is still starting.
+        self.assertEqual(camera["next_location"], "rtsp://192.0.2.1:8554/saw")
+        self.assertEqual(camera["tile_location"], "rtsp://192.0.2.1:8554/saw/tile")
 
     def test_tile_already_on_the_fallback_camera_has_no_fallback(self):
         from cctv.monitor_player import _stream_base
@@ -465,3 +467,38 @@ class SplashRecoveryTests(unittest.TestCase):
             self.assertEqual(player._on_tile_event(None, eos, "sink_2"), "drop")
         printed.assert_called_once()  # logged once, not every time
         self.assertEqual(player._on_tile_event(None, other, "sink_2"), "ok")
+
+    def test_tile_on_the_full_stream_goes_back_to_its_tile_stream_once_it_runs(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.GLib = Mock()
+        player._restart_source = Mock()
+        camera = {"heading": "Saw", "on_fallback": False, "showing_live": True,
+                  "main_location": "rtsp://192.0.2.1:8554/saw",
+                  "tile_location": "rtsp://192.0.2.1:8554/saw/tile", "tile_checks": 0}
+        player.cameras = {0: camera}
+        with patch("cctv.monitor_player._stream_available", return_value=False):
+            player._check_tile_return(0, camera)
+        self.assertEqual(camera["tile_checks"], 0)
+        with patch("cctv.monitor_player._stream_available", return_value=True) as available:
+            player._check_tile_return(0, camera)
+            player.GLib.idle_add.assert_not_called()
+            player._check_tile_return(0, camera)  # two answers in a row
+        available.assert_called_with("rtsp://192.0.2.1:8554/saw/tile")
+        player.GLib.idle_add.assert_called_once_with(player._return_to_tile, 0)
+        self.assertFalse(player._return_to_tile(0))
+        self.assertEqual(camera["main_location"], "rtsp://192.0.2.1:8554/saw/tile")
+        self.assertEqual(camera["next_location"], "rtsp://192.0.2.1:8554/saw/tile")
+        self.assertIsNone(camera["tile_location"])
+        player._restart_source.assert_called_once_with(0)
+
+    def test_tile_return_waits_while_on_the_fallback_camera_or_offline(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.GLib = Mock()
+        camera = {"on_fallback": True, "showing_live": True, "main_location": "rtsp://h/saw",
+                  "tile_location": "rtsp://h/saw/tile", "tile_checks": 1}
+        with patch("cctv.monitor_player._stream_available", return_value=True) as available:
+            player._check_tile_return(0, camera)
+            camera.update(on_fallback=False, showing_live=False)
+            player._check_tile_return(0, camera)
+        available.assert_not_called()
+        self.assertEqual(camera["tile_checks"], 0)

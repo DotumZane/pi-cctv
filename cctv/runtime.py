@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .media import CameraMedia, MonitorMedia, idle_monitor_pipeline, quad_pipeline
-from . import apt_cache, diagnostics, time_sync
+from . import apt_cache, diagnostics, journal_keep, time_sync
 
 
 LOCAL_DISCOVERY_PORT = 37981
@@ -257,8 +257,28 @@ def network_rate_metrics(clock: Callable[[], float] = time.monotonic,
     return {"network_tx_mbps": round(up, 2), "network_rx_mbps": round(down, 2)}
 
 
+def throttled_flags(run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> int | None:
+    """The Pi firmware's throttling flags (vcgencmd get_throttled), or None off a Pi.
+
+    Bits 0-3 are happening now (0 under-voltage, 1 clock capped, 2 throttled,
+    3 soft temperature limit); bits 16-19 are the same since boot.
+    """
+    vcgencmd = shutil.which("vcgencmd")
+    if not vcgencmd:
+        return None
+    try:
+        output = run([vcgencmd, "get_throttled"], capture_output=True, text=True, timeout=2, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"throttled=(0x[0-9a-fA-F]+)", output or "")
+    return int(match.group(1), 16) if match else None
+
+
 def system_metrics(include_camera: bool = False, include_display: bool = False) -> dict[str, float | int | bool]:
     metrics: dict[str, float | int | bool] = {}
+    flags = throttled_flags()
+    if flags is not None:
+        metrics["throttled"] = flags
     try:
         metrics["cpu_temperature_c"] = round(int(open("/sys/class/thermal/thermal_zone0/temp").read()) / 1000, 1)
     except (OSError, ValueError):
@@ -910,6 +930,15 @@ class DeviceRuntime:
         except (OSError, subprocess.SubprocessError) as exc:
             print(f"Unable to configure the dashboard time source: {exc}", flush=True)
 
+    def configure_log_storage(self) -> None:
+        """Keep the system log on the SD card so a reboot does not erase its history."""
+        try:
+            if journal_keep.configure():
+                journal_keep.apply()
+                print("System log will now be kept across reboots.", flush=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"Unable to keep the system log across reboots: {exc}", flush=True)
+
     def change_server_address(self, new_server: str, new_media_server: str | None = None) -> tuple[bool, str]:
         """Verify the new dashboard with this device credential, then persist endpoints."""
         try:
@@ -1557,6 +1586,7 @@ class DeviceRuntime:
                 print(f"Unable to apply setup Wi-Fi profile at startup: {exc}", flush=True)
             self.configure_package_cache()
             self.configure_time_source()
+            self.configure_log_storage()
             self.confirm_reboot_after_boot()
             while True:
                 # Keep local media responsive during dashboard/router outages;

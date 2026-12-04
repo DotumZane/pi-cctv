@@ -683,3 +683,15 @@ class LogExportTests(unittest.TestCase):
         command = run.call_args.args[0]
         self.assertIn("pi-cctv-agent", command)
         self.assertIn("pi-cctv-relay", command)
+
+
+class ThrottleTests(unittest.TestCase):
+    def test_throttle_flags_are_read_from_vcgencmd(self):
+        from cctv.runtime import throttled_flags
+        run = Mock(return_value=Mock(stdout="throttled=0x50005\n"))
+        with patch("cctv.runtime.shutil.which", return_value="/usr/bin/vcgencmd"):
+            self.assertEqual(throttled_flags(run), 0x50005)
+            run.return_value = Mock(stdout="garbage")
+            self.assertIsNone(throttled_flags(run))
+        with patch("cctv.runtime.shutil.which", return_value=None):
+            self.assertIsNone(throttled_flags(run))

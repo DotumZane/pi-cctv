@@ -274,7 +274,8 @@ class MonitorPlayer:
             camera["fallback_location"] = (
                 fallback_url if fallback_url and _stream_base(fallback_url) != _stream_base(main) else ""
             )
-        if any(camera.get("fallback_location") for camera in self.cameras.values()):
+        if any(camera.get("fallback_location") or (camera.get("main_location") or "").endswith("/tile")
+               for camera in self.cameras.values()):
             threading.Thread(target=self._watch_main_cameras, daemon=True).start()
         for index, camera in self.cameras.items():
             if camera.get("owner", index) != index:
@@ -603,6 +604,9 @@ class MonitorPlayer:
                 camera["source"].set_property("location", location[:-len("/tile")])
                 if camera.get("main_location") == location:
                     camera["main_location"] = location[:-len("/tile")]
+                # Keep checking the tile stream and go back to it once it runs.
+                camera["tile_location"] = location
+                camera["tile_checks"] = 0
                 camera["retry_count"] = 0
                 print(f"Camera {camera['heading']} tile stream unavailable; using its full stream", flush=True)
         except Exception as error:  # noqa: BLE001 - never stop the reconnect
@@ -634,9 +638,31 @@ class MonitorPlayer:
                 camera["on_fallback"] = False
                 camera["main_checks"] = 0
                 print(f"Camera {camera['heading']} is back; leaving the fallback camera", flush=True)
-                self._switch_location(index, camera["main_location"])
+                main = camera["main_location"]
+                if main.endswith("/tile"):
+                    # The camera's tile copy starts on demand and takes several
+                    # seconds, while its full stream is already up: show that
+                    # now and move to the tile copy once it is running.
+                    camera["tile_location"] = main
+                    camera["tile_checks"] = 0
+                    camera["main_location"] = main = _stream_base(main)
+                self._switch_location(index, main)
         except Exception as error:  # noqa: BLE001 - an idle callback must not stop the player
             self._log_once(f"return:{index}", f"Could not switch back to {camera.get('heading')}: {error}")
+        return False
+
+    def _return_to_tile(self, index: int) -> bool:
+        camera = self.cameras.get(index)
+        try:
+            tile = camera.get("tile_location") if camera else None
+            if tile and not camera.get("on_fallback") and camera.get("main_location") != tile:
+                camera["main_location"] = tile
+                camera["tile_location"] = None
+                camera["tile_checks"] = 0
+                print(f"Camera {camera['heading']} tile stream is running; switching back to it", flush=True)
+                self._switch_location(index, tile)
+        except Exception as error:  # noqa: BLE001 - an idle callback must not stop the player
+            self._log_once(f"tile-return:{index}", f"Could not switch {camera.get('heading')} back to its tile stream: {error}")
         return False
 
     def _switch_location(self, index: int, location: str) -> None:
@@ -648,11 +674,31 @@ class MonitorPlayer:
             return  # the reconnect already under way picks up next_location
         self._restart_source(index)
 
+    def _check_tile_return(self, index: int, camera: dict) -> None:
+        """A tile moved to the full stream goes back to the smaller tile stream once it runs again.
+
+        Asking the camera relay for the tile stream also starts the camera's
+        on-demand tile copy, so these checks warm it up.
+        """
+        tile = camera.get("tile_location")
+        if not tile or camera.get("on_fallback") or camera.get("main_location") == tile:
+            return
+        if not camera.get("showing_live"):
+            camera["tile_checks"] = 0
+            return
+        if _stream_available(tile):
+            camera["tile_checks"] = camera.get("tile_checks", 0) + 1
+            if camera["tile_checks"] == MAIN_CHECKS_TO_RETURN:
+                self.GLib.idle_add(self._return_to_tile, index)
+        else:
+            camera["tile_checks"] = 0
+
     def _watch_main_cameras(self) -> None:
         """While a tile shows the fallback camera, check whether its own camera is sending video again."""
         while True:
             time.sleep(MAIN_CHECK_SECONDS)
             for index, camera in list(self.cameras.items()):
+                self._check_tile_return(index, camera)
                 if not camera.get("fallback_location"):
                     continue
                 published = _stream_available(_stream_base(camera["main_location"]))
