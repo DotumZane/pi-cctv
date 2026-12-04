@@ -1229,6 +1229,9 @@ class Handler(BaseHTTPRequestHandler):
             # Monitors read the camera Pi directly. Keep this map with the
             # assignment so a monitor can cache the route for server outages.
             assignment["camera_sources"] = {}
+            # Cameras whose relay can send a small <camera>/tile stream; monitors
+            # use it for small 2x2 tiles so they decode far less video.
+            assignment["tile_sources"] = []
             assignment["camera_names"] = {
                 camera_id: camera.get("name", camera_id)
                 for camera_id, camera in cameras.items()
@@ -1246,6 +1249,8 @@ class Handler(BaseHTTPRequestHandler):
                 # camera after either one comes back.
                 if version_parts >= (0, 1, 29) and camera.get("ip_address"):
                     assignment["camera_sources"][camera_id] = camera["ip_address"]
+                if metadata.get("tile_stream_ready") is True:
+                    assignment["tile_sources"].append(camera_id)
             self.send_json(assignment)
             return
         self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)

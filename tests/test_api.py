@@ -213,6 +213,17 @@ class ApiTests(unittest.TestCase):
         self.call("PUT", "/api/monitors/mon-1/assignment", {"layout": "2x2", "cameras": ["cam-1", "", "cam-1"]})
         self.assertFalse(store.pending_command("mon-1", "restart_media"))
 
+    def test_monitor_learns_which_cameras_offer_a_tile_stream(self):
+        store = self.httpd.store
+        self.call("POST", "/api/devices", {"id": "cam-1", "kind": "camera", "name": "Saw"})
+        self.call("POST", "/api/devices", {"id": "cam-2", "kind": "camera", "name": "Edger"})
+        self.call("POST", "/api/devices", {"id": "mon-1", "kind": "monitor", "name": "Monitor"})
+        store.heartbeat("cam-1", "192.0.2.1", json.dumps({"agent_version": __agent_version__, "tile_stream_ready": True}))
+        store.heartbeat("cam-2", "192.0.2.2", json.dumps({"agent_version": __agent_version__, "tile_stream_ready": False}))
+        status, assignment = self.call("GET", "/api/monitors/mon-1/assignment")
+        self.assertEqual(status, 200)
+        self.assertEqual(assignment["tile_sources"], ["cam-1"])
+
     def test_device_changes_reach_the_right_devices(self):
         store = self.httpd.store
         store.register({"id": "cam-1", "kind": "camera", "name": "Saw"})

@@ -74,6 +74,23 @@ class SplashRecoveryTests(unittest.TestCase):
         other.get_event.return_value.type = player.Gst.EventType.CAPS
         self.assertEqual(player._on_camera_event(None, other, 0), player.Gst.PadProbeReturn.OK)
 
+    def test_tile_stream_that_never_starts_falls_back_to_the_full_stream(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        source = Mock()
+        source.get_property.return_value = "rtsp://192.0.2.1:8554/cam-1/tile"
+        camera = {"source": source, "heading": "Saw", "retry_count": 2}
+        player._fall_back_from_tile_stream(camera)
+        source.set_property.assert_not_called()
+        camera["retry_count"] = 3
+        player._fall_back_from_tile_stream(camera)
+        source.set_property.assert_called_once_with("location", "rtsp://192.0.2.1:8554/cam-1")
+        self.assertEqual(camera["retry_count"], 0)
+        # A tile stream that has worked is kept through later dropouts.
+        source.reset_mock()
+        camera.update(retry_count=5, source_delivered=True)
+        player._fall_back_from_tile_stream(camera)
+        source.set_property.assert_not_called()
+
     def test_not_linked_error_retries_source_before_rebuilding(self):
         player = MonitorPlayer.__new__(MonitorPlayer)
         player.Gst = Mock()

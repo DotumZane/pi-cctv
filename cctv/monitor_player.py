@@ -18,6 +18,8 @@ from pathlib import Path
 OVERLAY_SECONDS = 60
 OFFLINE_AFTER_SECONDS = 3.0
 MAX_CAMERA_BRANCHES = 4
+# Reconnect attempts on a camera's small 2x2 tile stream before using its full stream.
+TILE_FALLBACK_RETRIES = 3
 RECONNECT_AFTER_SECONDS = 8.0
 
 
@@ -285,6 +287,7 @@ class MonitorPlayer:
                     camera["healthy_since"] = camera["last_frame"]
                 camera["last_received"] = datetime.now().astimezone()
                 camera["not_linked_errors"] = 0
+                self.cameras.get(camera.get("owner", index), camera)["source_delivered"] = True
                 should_switch = not camera["showing_live"]
             if should_switch:
                 self.GLib.idle_add(self._show_live, index)
@@ -439,11 +442,24 @@ class MonitorPlayer:
         with self.lock:
             for tile in tiles:
                 self.cameras[tile]["last_frame"] = None
+        self._fall_back_from_tile_stream(camera)
         camera["source"].set_state(self.Gst.State.PLAYING)
         for tile in tiles:
             self.cameras[tile]["last_retry_at"] = time.monotonic()
             self.cameras[tile]["restarting"] = False
         return False
+
+    def _fall_back_from_tile_stream(self, camera: dict) -> None:
+        """Switch a 2x2 tile to the camera's full stream if its small tile stream never starts."""
+        try:
+            location = camera["source"].get_property("location") or ""
+            if (location.endswith("/tile") and not camera.get("source_delivered")
+                    and camera.get("retry_count", 0) >= TILE_FALLBACK_RETRIES):
+                camera["source"].set_property("location", location[:-len("/tile")])
+                camera["retry_count"] = 0
+                print(f"Camera {camera['heading']} tile stream unavailable; using its full stream", flush=True)
+        except Exception as error:  # noqa: BLE001 - never stop the reconnect
+            self._log_once(f"tile:{camera.get('heading')}", f"Could not switch {camera.get('heading')} to its full stream: {error}")
 
     def _find_elements(self, factory: str) -> list:
         elements = []

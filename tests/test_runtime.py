@@ -40,6 +40,35 @@ class RuntimeTests(unittest.TestCase):
         single = command_for_assignment({"layout": "single", "cameras": json.dumps(["cam-1"])}, "media")
         self.assertIn("cam-1", single)
 
+    def test_small_two_by_two_tiles_use_the_camera_tile_stream(self):
+        assignment = {"layout": "2x2", "cameras": json.dumps(["cam-1", "cam-2", "cam-3"]),
+                      "camera_sources": {"cam-1": "192.0.2.1", "cam-2": "192.0.2.2"},
+                      "tile_sources": ["cam-1", "cam-3"]}
+        command = command_for_assignment(assignment, "media", {"width": 1920, "height": 1080, "auto_resolution": False})
+        self.assertIn("location=rtsp://192.0.2.1:8554/cam-1/tile ", command)
+        # No tile stream on cam-2; cam-3 is read through the server, which has none.
+        self.assertIn("location=rtsp://192.0.2.2:8554/cam-2 ", command)
+        self.assertIn("location=rtsp://media:8554/cam-3 ", command)
+        # 4K tiles are 1920x1080, bigger than the tile stream, so they keep the full stream.
+        big = command_for_assignment(assignment, "media", {"width": 3840, "height": 2160, "auto_resolution": False})
+        self.assertNotIn("/tile", big)
+        single = command_for_assignment({**assignment, "layout": "single"}, "media")
+        self.assertNotIn("/tile", single)
+
+    def test_camera_reports_tile_stream_support_from_its_relay(self):
+        from cctv.runtime import tile_stream_ready
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            relay, install = root / "relay.yml", root / "pi-cctv"
+            (install / "scripts").mkdir(parents=True)
+            self.assertFalse(tile_stream_ready(relay, install))
+            relay.write_text("paths:\n  all:\n    source: publisher\n")
+            (install / "scripts" / "pi-cctv-tile-stream.sh").write_text("#!/bin/sh\n")
+            self.assertFalse(tile_stream_ready(relay, install))
+            relay.write_text("runOnDemand: /bin/sh /opt/pi-cctv/scripts/pi-cctv-tile-stream.sh\n")
+            with patch("cctv.runtime.shutil.which", return_value="/usr/bin/gst-launch-1.0"):
+                self.assertTrue(tile_stream_ready(relay, install))
+
     def test_change_wait_backs_off_on_older_dashboards_and_outages(self):
         import urllib.error
         runtime = DeviceRuntime("monitor", "mon-1", "Monitor", "", "http://server", "media")

@@ -27,7 +27,10 @@ def gst_string(value: str) -> str:
 
 
 def _camera_label(stream_url: str) -> str:
-    return unquote(urlsplit(stream_url).path.rsplit("/", 1)[-1]) or "Camera"
+    path = urlsplit(stream_url).path
+    if path.endswith("/tile"):  # a camera's small 2x2 tile stream
+        path = path[:-len("/tile")]
+    return unquote(path.rsplit("/", 1)[-1]) or "Camera"
 
 
 SPLASH_IMAGE = "/opt/pi-cctv/assets/rsg-monitor-splash.png"

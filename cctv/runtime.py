@@ -37,6 +37,9 @@ LOCAL_DISCOVERY_REQUEST = "PI-CCTV-DISCOVER-1"
 CAMERA_PROBE_INTERVAL = 30.0
 # The dashboard holds a change wait open for up to 20 s; allow for a slow reply.
 CHANGE_WAIT_SECONDS = 20
+# Size of the camera relay's on-demand <camera>/tile stream (pi-cctv-tile-stream.sh).
+TILE_STREAM_WIDTH = 960
+TILE_STREAM_HEIGHT = 540
 CHANGE_WAIT_TIMEOUT = CHANGE_WAIT_SECONDS + 10
 _camera_probe_at = 0.0
 _camera_probe_result: bool | None = None
@@ -412,6 +415,17 @@ def http_json(url: str, method: str = "GET", payload: dict | None = None, token:
         return json.load(response)
 
 
+def tile_stream_ready(relay_config: Path = Path("/etc/pi-cctv/relay.yml"),
+                      install_dir: Path = Path("/opt/pi-cctv")) -> bool:
+    """True when this camera's relay can make the small <camera>/tile stream for 2x2 tiles."""
+    try:
+        return ("pi-cctv-tile-stream.sh" in relay_config.read_text()
+                and (install_dir / "scripts" / "pi-cctv-tile-stream.sh").is_file()
+                and shutil.which("gst-launch-1.0") is not None)
+    except OSError:
+        return False
+
+
 def camera_stream_published(media_server: str, device_id: str) -> bool:
     """Check RTSP metadata without opening a second camera video stream."""
     path = urllib.parse.quote(device_id, safe="")
@@ -473,6 +487,12 @@ def command_for_assignment(assignment: dict, media_server: str, settings: dict |
     width, height = _monitor_output_size(settings)
     if assignment.get("layout", "single") == "2x2":
         width, height = _quad_output_size(settings)
+        if width // 2 <= TILE_STREAM_WIDTH and height // 2 <= TILE_STREAM_HEIGHT:
+            # A tile this small gains nothing from the full camera stream; the
+            # camera's small tile stream is a quarter of the decoding work.
+            tile_cameras = set(assignment.get("tile_sources") or [])
+            urls = [f"{url}/tile" if url and camera in tile_cameras and (assignment.get("camera_sources") or {}).get(camera)
+                    else url for camera, url in zip(cameras, urls)]
         return quad_pipeline(urls, width, height, preview_id=settings.get("preview_id", "default"),
                              scale_mode=settings.get("scale_mode", "fit"),
                              show_camera_name=settings.get("show_camera_name", False), camera_name=camera_name,
@@ -843,6 +863,7 @@ class DeviceRuntime:
                    "recent_logs": recent_logs(), "system_warnings": system_warnings()}
         if self.role == "camera":
             payload["direct_rtsp_ready"] = camera_stream_published("127.0.0.1", self.device_id)
+            payload["tile_stream_ready"] = tile_stream_ready()
         if self.role == "monitor":
             payload["displays"] = connected_displays()
         if self.pending_log_export:
