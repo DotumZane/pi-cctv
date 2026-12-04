@@ -36,6 +36,8 @@ LOCAL_DISCOVERY_PORT = 37981
 LOCAL_DISCOVERY_REQUEST = "PI-CCTV-DISCOVER-1"
 CAMERA_PROBE_INTERVAL = 30.0
 # The dashboard holds a change wait open for up to 20 s; allow for a slow reply.
+# A monitor player that exits this soon after starting counts as a quick exit.
+QUICK_EXIT_SECONDS = 30
 CHANGE_WAIT_SECONDS = 20
 # Size of the camera relay's on-demand <camera>/tile stream (pi-cctv-tile-stream.sh).
 TILE_STREAM_WIDTH = 960
@@ -497,7 +499,8 @@ def command_for_assignment(assignment: dict, media_server: str, settings: dict |
         return quad_pipeline(urls, width, height, preview_id=settings.get("preview_id", "default"),
                              scale_mode=settings.get("scale_mode", "fit"),
                              show_camera_name=settings.get("show_camera_name", False), camera_name=camera_name,
-                             camera_names=_assignment_camera_names(assignment))
+                             camera_names=_assignment_camera_names(assignment),
+                             basic=bool(settings.get("basic_quad")))
     return MonitorMedia(
         next(url for url in urls if url), fullscreen=settings.get("kiosk", True), width=width, height=height,
         scale_mode=settings.get("scale_mode", "fit"),
@@ -655,6 +658,10 @@ class DeviceRuntime:
         self.camera_unpublished_checks = 0
         self.media_started_at = 0.0
         self.forwarder: subprocess.Popen | None = None
+        # A monitor whose player keeps stopping right after it starts falls
+        # back to the basic 2x2 pipeline for the life of this agent.
+        self.quick_media_exits = 0
+        self.basic_monitor_pipeline = False
         self.next_forward_retry = 0.0
         self.enrollment_pending = False
         self.next_enrollment_retry = 0.0
@@ -1247,6 +1254,7 @@ class DeviceRuntime:
         self.apply_monitor_blanking(settings.get("prevent_blanking", True))
         settings["camera_name"] = self.name
         settings["preview_id"] = self.device_id
+        settings["basic_quad"] = self.basic_monitor_pipeline
         try:
             # Assignment refresh is best-effort; cached routing and local
             # camera discovery must start promptly during an offline boot.
@@ -1340,11 +1348,23 @@ class DeviceRuntime:
             return
         if signature == self.last_command and time.monotonic() < self.next_media_retry:
             return
+        exited = False
         for process in self.processes:
             code = process.poll()
             if code is not None:
+                exited = True
                 # A negative code is the signal that ended it (-11 a crash, -9 killed).
                 print(f"Media pipeline for {self.device_id} exited with code {code}", flush=True)
+        if self.role == "monitor" and exited and signature == self.last_command:
+            if time.monotonic() - self.media_started_at < QUICK_EXIT_SECONDS:
+                self.quick_media_exits += 1
+            else:
+                self.quick_media_exits = 0
+            if self.quick_media_exits >= 2 and not self.basic_monitor_pipeline:
+                self.basic_monitor_pipeline = True
+                print("Monitor player keeps stopping right after it starts; using the basic 2x2 pipeline", flush=True)
+                commands = self.desired_command()
+                signature = tuple(commands)
         self.stop_media()
         self.last_command = signature
         self.preview_started_ns = time.time_ns()

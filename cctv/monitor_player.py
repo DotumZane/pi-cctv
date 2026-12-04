@@ -37,6 +37,8 @@ FALLBACK_WHEN_PUBLISHED_SECONDS = 30.0
 # this long the decoder is wedged and the player restarts.
 SOURCE_STOP_TIMEOUT = 4.0
 RECONNECT_AFTER_SECONDS = 8.0
+# Seconds between 1900 (NTP's epoch, used by RTCP sender reports) and 1970.
+NTP_UNIX_OFFSET = 2208988800
 # The player restarts itself if the display has not been playing this long,
 # or if its main loop stops answering for this long.
 OUTPUT_STALL_SECONDS = 15.0
@@ -208,6 +210,7 @@ class MonitorPlayer:
             self.splash_selector.set_property("active-pad", self.splash_selector.get_static_pad("sink_0" if fallback else "sink_1"))
             if fallback:
                 print("Monitor splash disabled after output stalled; using normal output", flush=True)
+        self.ntp_caps = Gst.Caps.from_string("timestamp/x-ntp")
         self.cameras = {}
         # A 2×2 tile can be empty, so camera branches need not be numbered
         # consecutively (a camera in tile 4 alone is branch 3).
@@ -279,6 +282,12 @@ class MonitorPlayer:
             # so the screen froze on its first slate frame for good. The player
             # starts and restarts every camera source itself instead.
             camera["source"].set_locked_state(True)
+            # RTCP sender reports carry the camera relay's clock time for each
+            # frame; with both Pis' clocks set from the dashboard, that gives a
+            # true camera-to-screen delay. Set here, not in the pipeline text,
+            # so a GStreamer without the property still builds the pipeline.
+            if camera["source"].find_property("add-reference-timestamp-meta") is not None:
+                camera["source"].set_property("add-reference-timestamp-meta", True)
             camera["source"].connect("pad-added", self._on_rtp_pad, index)
             depay_sink = camera["depay"].get_static_pad("sink") if camera["depay"] is not None else None
             if depay_sink is not None:
@@ -346,10 +355,26 @@ class MonitorPlayer:
                 camera["last_received"] = datetime.now().astimezone()
                 camera["not_linked_errors"] = 0
                 self.cameras.get(camera.get("owner", index), camera)["source_delivered"] = True
+                delay = self._camera_delay(info.get_buffer())
+                if delay is not None:
+                    previous = camera.get("camera_delay")
+                    camera["camera_delay"] = delay if previous is None else previous * 0.9 + delay * 0.1
                 should_switch = not camera["showing_live"]
             if should_switch:
                 self.GLib.idle_add(self._show_live, index)
         return self.Gst.PadProbeReturn.OK
+
+    def _camera_delay(self, buffer) -> float | None:
+        """Seconds since the camera relay sent this frame, from its RTCP sender time."""
+        try:
+            meta = buffer.get_reference_timestamp_meta(self.__dict__.get("ntp_caps"))
+        except Exception:  # noqa: BLE001 - older bindings, or no caps in a test
+            return None
+        if not meta:
+            return None
+        delay = time.time() - (meta.timestamp / 1e9 - NTP_UNIX_OFFSET)
+        # Outside this range the two Pis' clocks are not in step; show nothing.
+        return delay if 0 <= delay <= 10 else None
 
     def _show_live(self, index: int) -> bool:
         camera = self.cameras[index]
@@ -817,10 +842,21 @@ class MonitorPlayer:
             stats = (
                 f"STATS FOR NERDS  ·  {resolution} @ {fps:.1f} fps\n"
                 f"Incoming bitrate  {_format_rate(bitrate)}\n"
-                f"Pipeline age estimate  {age_text}  ·  Stream uptime  {uptime}s"
+                f"Monitor pipeline  {age_text}  ·  Stream uptime  {uptime}s\n"
+                f"Camera to screen  {self._camera_delay_text()}"
             )
             self.overlay.set_property("text", stats)
         return True
+
+    def _camera_delay_text(self) -> str:
+        """Each camera's delay from its relay to this monitor, from synced clocks."""
+        parts = []
+        with self.lock:
+            for index, camera in sorted(self.cameras.items()):
+                delay = camera.get("camera_delay")
+                if delay is not None and camera.get("showing_live"):
+                    parts.append(f"{display_name(camera['heading'])} {delay * 1000:.0f} ms")
+        return "  ·  ".join(parts) if parts else "unavailable"
 
     def run(self) -> int:
         result = self.pipeline.set_state(self.Gst.State.PLAYING)

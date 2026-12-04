@@ -43,7 +43,7 @@ OFFLINE_TEXT_YPOS = 0.8
 STANDBY_CAPS = "video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1,framerate=5/1"
 
 
-def _offline_branch(index: int, label: str, width: int, height: int) -> str:
+def _offline_branch(index: int, label: str, width: int, height: int, fps: int = 5) -> str:
     # The standby source keeps the display and its dashboard preview alive even
     # when the RTSP source has not connected or has stopped delivering frames.
     # It shows the RSG logo with the camera status underneath, so startup moves
@@ -53,6 +53,17 @@ def _offline_branch(index: int, label: str, width: int, height: int) -> str:
     # Both inputs share STANDBY_CAPS, so that switch never resets the display.
     heading = gst_string(f"{label} — Camera offline")
     caps = STANDBY_CAPS.format(width=width, height=height)
+    if fps != 5:
+        # In a 2x2 the compositor waits for every visible tile, so a 5 fps
+        # slate made the camera tiles beside it arrive in bursts. Here the
+        # logo is scaled once, before imagefreeze repeats it at the 2x2 rate.
+        still = caps.replace(",framerate=5/1", "")
+        caps = f"{still},framerate={fps}/1"
+        logo = (f"filesrc location={quote(SPLASH_IMAGE)} ! pngdec ! videoconvert ! videoscale add-borders=true ! "
+                f"videoconvert ! {still} ! imagefreeze is-live=true ! {caps} ! ")
+    else:
+        logo = (f"filesrc location={quote(SPLASH_IMAGE)} ! pngdec ! videoconvert ! imagefreeze is-live=true ! "
+                f"videoscale add-borders=true ! videoconvert ! {caps} ! ")
     return (
         f"input-selector name=cctv_saver_{index} sync-streams=false ! "
         f"textoverlay name=cctv_offline_{index} text={heading} font-desc=\"Sans 20\" "
@@ -60,8 +71,7 @@ def _offline_branch(index: int, label: str, width: int, height: int) -> str:
         f"halignment=position valignment=position xpos=0.5 ypos={OFFLINE_TEXT_YPOS} line-alignment=center ! "
         "queue max-size-buffers=2 leaky=downstream ! "
         f"cctv_selector_{index}.sink_0 "
-        f"filesrc location={quote(SPLASH_IMAGE)} ! pngdec ! videoconvert ! imagefreeze is-live=true ! "
-        f"videoscale add-borders=true ! videoconvert ! {caps} ! cctv_saver_{index}.sink_0 "
+        f"{logo}cctv_saver_{index}.sink_0 "
         f"videotestsrc is-live=true pattern=black ! {caps} ! cctv_saver_{index}.sink_1"
     )
 
@@ -250,8 +260,12 @@ QUAD_FPS = 30
 
 def quad_pipeline(stream_urls: list[str | None], width: int = 1920, height: int = 1080, preview_id: str = "default",
                   scale_mode: str = "fit", show_camera_name: bool = False, camera_name: str = "",
-                  camera_names: list[str] | None = None) -> str:
+                  camera_names: list[str] | None = None, basic: bool = False) -> str:
     """Build a 2×2 decoder pipeline for one to four RTSP streams.
+
+    ``basic`` builds the 0.1.95 pipeline, which the agent falls back to if
+    this one keeps stopping on a monitor (5 fps slates, decoder format left
+    to negotiation).
 
     Tiles fill left to right, top to bottom. A ``None`` entry leaves that
     tile empty, so a camera chosen for tile 4 stays in tile 4.
@@ -259,6 +273,9 @@ def quad_pipeline(stream_urls: list[str | None], width: int = 1920, height: int 
     if len(stream_urls) > 4 or not any(stream_urls):
         raise ValueError("a 2x2 layout requires between one and four streams")
     cell_width, cell_height = max(1, width // 2), max(1, height // 2)
+    # Ask the decoder for I420, the 2x2 output's format, so the compositor does
+    # not convert every camera frame; NV12 stays allowed if it cannot.
+    decoded = "" if basic else "video/x-raw,format=(string){I420,NV12} ! "
     scaling = (f"aspectratiocrop aspect-ratio={cell_width}/{cell_height} ! videoscale add-borders=false"
                if scale_mode == "fill" else "videoscale add-borders=true")
     empty_tile = (
@@ -286,7 +303,7 @@ def quad_pipeline(stream_urls: list[str | None], width: int = 1920, height: int 
         label = (camera_names or [])[index] if camera_names and index < len(camera_names) and camera_names[index] else _camera_label(url)
         branches.append(
             f"input-selector name=cctv_selector_{index} sync-streams=false ! compositor.sink_{index} "
-            f"{_offline_branch(index, label, cell_width, cell_height)}"
+            f"{_offline_branch(index, label, cell_width, cell_height, 5 if basic else QUAD_FPS)}"
         )
         owner = owners[url]
         branches.append(
@@ -296,7 +313,7 @@ def quad_pipeline(stream_urls: list[str | None], width: int = 1920, height: int 
     for url, owner in owners.items():
         branches.append(
             f"rtspsrc name=cctv_source_{owner} location={quote(url)} protocols=tcp latency={MONITOR_JITTER_MS} drop-on-latency=true ! "
-            f"rtph264depay name=cctv_depay_{owner} ! h264parse ! v4l2h264dec ! videoconvert ! {scaling} ! "
+            f"rtph264depay name=cctv_depay_{owner} ! h264parse ! v4l2h264dec ! {decoded}videoconvert ! {scaling} ! "
             f"video/x-raw,width={cell_width},height={cell_height},pixel-aspect-ratio=1/1 ! tee name=cctv_fan_{owner}"
         )
     for index in range(len(stream_urls), 4):

@@ -492,6 +492,47 @@ class RuntimeTests(unittest.TestCase):
             runtime.reconcile_media()
         process_factory.assert_called_once_with("pipeline", shell=True, start_new_session=True)
 
+    def test_monitor_player_that_keeps_stopping_falls_back_to_basic_pipeline(self):
+        runtime = DeviceRuntime("monitor", "mon-1", "Monitor", "", "http://server", "media", process_factory=Mock())
+        runtime.media_retry_seconds = 1
+
+        def desired():
+            return ["basic"] if runtime.basic_monitor_pipeline else ["smooth"]
+
+        def start_and_die(at):
+            dead = Mock()
+            dead.poll.return_value = -11
+            runtime.processes = [dead]
+            runtime.media_started_at = at
+
+        with patch.object(runtime, "desired_command", side_effect=desired):
+            runtime.last_command = ("smooth",)
+            start_and_die(100.0)
+            with patch("cctv.runtime.time.monotonic", return_value=106.0):
+                runtime.reconcile_media()  # first quick exit: same pipeline again
+            self.assertFalse(runtime.basic_monitor_pipeline)
+            self.assertEqual(runtime.last_command, ("smooth",))
+            start_and_die(110.0)
+            with patch("cctv.runtime.time.monotonic", return_value=116.0):
+                runtime.reconcile_media()  # second in a row: basic pipeline
+        self.assertTrue(runtime.basic_monitor_pipeline)
+        self.assertEqual(runtime.last_command, ("basic",))
+
+    def test_monitor_player_that_ran_a_while_is_not_counted_as_a_quick_exit(self):
+        runtime = DeviceRuntime("monitor", "mon-1", "Monitor", "", "http://server", "media", process_factory=Mock())
+        runtime.media_retry_seconds = 1
+        runtime.quick_media_exits = 1
+        runtime.last_command = ("smooth",)
+        dead = Mock()
+        dead.poll.return_value = 0
+        runtime.processes = [dead]
+        runtime.media_started_at = 100.0
+        with patch.object(runtime, "desired_command", return_value=["smooth"]), \
+                patch("cctv.runtime.time.monotonic", return_value=500.0):
+            runtime.reconcile_media()
+        self.assertEqual(runtime.quick_media_exits, 0)
+        self.assertFalse(runtime.basic_monitor_pipeline)
+
     def test_monitor_schedule_selects_weekday_route_and_handles_overnight(self):
         assignment = {"layout": "single", "cameras": '["cam-default"]', "outputs": "[]"}
         settings = {"schedule_enabled": True, "schedules": [

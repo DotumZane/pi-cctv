@@ -425,3 +425,29 @@ class SplashRecoveryTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 player._watch_main_loop()
         exit_.assert_called_once_with(3)
+
+    def test_camera_delay_comes_from_the_relay_sender_time(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.ntp_caps = object()
+        buffer = Mock()
+        sent = 1_800_000_000.0  # unix seconds
+        buffer.get_reference_timestamp_meta.return_value = Mock(timestamp=int((sent + 2208988800) * 1e9))
+        with patch("cctv.monitor_player.time.time", return_value=sent + 0.18):
+            self.assertAlmostEqual(player._camera_delay(buffer), 0.18, places=3)
+        # Clocks out of step (a negative or huge delay) show nothing.
+        with patch("cctv.monitor_player.time.time", return_value=sent - 1):
+            self.assertIsNone(player._camera_delay(buffer))
+        buffer.get_reference_timestamp_meta.return_value = None
+        self.assertIsNone(player._camera_delay(buffer))
+
+    def test_overlay_lists_each_live_cameras_delay(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.lock = threading.Lock()
+        player.cameras = {
+            0: {"heading": "trimmer-outfeed-camera", "camera_delay": 0.1804, "showing_live": True},
+            1: {"heading": "Saw", "camera_delay": 0.09, "showing_live": False},
+            2: {"heading": "edger", "showing_live": True},
+        }
+        self.assertEqual(player._camera_delay_text(), "Trimmer Outfeed Camera 180 ms")
+        player.cameras[0]["showing_live"] = False
+        self.assertEqual(player._camera_delay_text(), "unavailable")
