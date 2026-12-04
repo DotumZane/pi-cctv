@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import os
 import random
 import shlex
 import signal
@@ -30,6 +31,10 @@ FALLBACK_AFTER_SECONDS = 5.0
 MAIN_CHECK_SECONDS = 3.0
 MAIN_CHECKS_TO_RETURN = 2
 RECONNECT_AFTER_SECONDS = 8.0
+# The player restarts itself if the display has not been playing this long,
+# or if its main loop stops answering for this long.
+OUTPUT_STALL_SECONDS = 15.0
+MAIN_LOOP_STALL_SECONDS = 20.0
 
 
 # Offline slate text on the white RSG standby image: the camera name in bold,
@@ -262,6 +267,12 @@ class MonitorPlayer:
         for index, camera in self.cameras.items():
             if camera.get("owner", index) != index:
                 continue  # a shared source is watched once, by its owner tile
+            # A camera that is unreachable when the player starts (both Pis
+            # rebooting after an update) fails its state change. Inside the
+            # pipeline's own change that failure left the whole pipeline paused,
+            # so the screen froze on its first slate frame for good. The player
+            # starts and restarts every camera source itself instead.
+            camera["source"].set_locked_state(True)
             camera["source"].connect("pad-added", self._on_rtp_pad, index)
             depay_sink = camera["depay"].get_static_pad("sink") if camera["depay"] is not None else None
             if depay_sink is not None:
@@ -447,6 +458,10 @@ class MonitorPlayer:
         # GLib drops a timer whose callback raises, which would leave the
         # monitor frozen on the last frame. Keep every camera's check isolated.
         now = time.monotonic()
+        try:
+            self._check_output(now)
+        except Exception as error:  # noqa: BLE001
+            self._log_once("output", f"Monitor output check failed: {error}")
         for index, camera in self.cameras.items():
             try:
                 with self.lock:
@@ -472,11 +487,22 @@ class MonitorPlayer:
             self.cameras[tile]["last_retry_at"] = time.monotonic()
             self.cameras[tile]["healthy_since"] = None
             self._show_offline(tile)
-        camera["source"].set_state(self.Gst.State.NULL)
+        self._stop_source(camera)
         camera["retry_count"] = camera.get("retry_count", 0) + 1
         delay_ms = min(self.reconnect_seconds * 1000, 250 * (2 ** min(camera["retry_count"] - 1, 8)))
         print(f"Reconnecting camera {camera['heading']} in {delay_ms} ms", flush=True)
         self.GLib.timeout_add(delay_ms, self._resume_source, index)
+
+    def _stop_source(self, camera: dict) -> None:
+        camera["source"].set_state(self.Gst.State.NULL)
+
+    def _start_source(self, camera: dict) -> None:
+        # Camera sources are locked out of the pipeline's own state changes
+        # (see __init__), so give each one the pipeline's clock times itself.
+        source = camera["source"]
+        source.set_base_time(self.pipeline.get_base_time())
+        source.set_start_time(self.Gst.CLOCK_TIME_NONE)
+        source.set_state(self.Gst.State.PLAYING)
 
     def _resume_source(self, index: int) -> bool:
         camera = self.cameras[index]
@@ -489,7 +515,7 @@ class MonitorPlayer:
             camera["source"].set_property("location", next_location)
         else:
             self._fall_back_from_tile_stream(camera)
-        camera["source"].set_state(self.Gst.State.PLAYING)
+        self._start_source(camera)
         for tile in tiles:
             self.cameras[tile]["last_retry_at"] = time.monotonic()
             self.cameras[tile]["restarting"] = False
@@ -660,6 +686,13 @@ class MonitorPlayer:
         return self.Gst.PadProbeReturn.OK
 
     def _on_bus_message(self, _bus, message) -> None:
+        if message.type == self.Gst.MessageType.STATE_CHANGED and message.src == self.pipeline:
+            _old, new, _pending = message.parse_state_changed()
+            if new == self.Gst.State.PLAYING:
+                # Cameras start only once the display is playing: an error from
+                # a camera during the display's own start would cancel it.
+                self._start_cameras()
+            return
         if message.type == self.Gst.MessageType.ERROR:
             error, debug = message.parse_error()
             print(f"Monitor media error: {error}; {debug or ''}", flush=True)
@@ -735,11 +768,66 @@ class MonitorPlayer:
         result = self.pipeline.set_state(self.Gst.State.PLAYING)
         if result == self.Gst.StateChangeReturn.FAILURE:
             raise RuntimeError("GStreamer could not start the monitor pipeline")
+        self.alive_at = time.monotonic()
+        self.GLib.timeout_add(1000, self._mark_alive)
+        threading.Thread(target=self._watch_main_loop, daemon=True).start()
         try:
             self.loop.run()
         finally:
+            for camera in self._camera_owners():
+                camera["source"].set_state(self.Gst.State.NULL)
             self.pipeline.set_state(self.Gst.State.NULL)
         return 0
+
+    def _camera_owners(self) -> list[dict]:
+        return [camera for index, camera in self.cameras.items() if camera.get("owner", index) == index]
+
+    def _start_cameras(self) -> None:
+        if self.__dict__.get("cameras_started"):
+            return
+        self.cameras_started = True
+        for camera in self._camera_owners():
+            if not camera["restarting"]:
+                self._start_source(camera)
+
+    def _mark_alive(self) -> bool:
+        self.alive_at = time.monotonic()
+        return True
+
+    def _check_output(self, now: float) -> None:
+        """Restart the player if its display output never reaches playing."""
+        result, state, pending = self.pipeline.get_state(0)
+        if state == self.Gst.State.PLAYING:
+            self.not_playing_since = None
+            self._start_cameras()
+            return
+        if self.__dict__.get("not_playing_since") is None:
+            self.not_playing_since = now
+            return
+        stalled = now - self.not_playing_since
+        if result == self.Gst.StateChangeReturn.FAILURE or pending == self.Gst.State.VOID_PENDING:
+            # An error during the start (or a stray one later) cancels the
+            # pipeline's move to playing and leaves the screen on a still
+            # frame. Asking again is safe: the cameras are not part of it.
+            if now - self.__dict__.get("replay_at", 0.0) >= 2:
+                self.replay_at = now
+                print("Monitor output paused; starting it again", flush=True)
+                self.pipeline.set_state(self.Gst.State.PLAYING)
+        if stalled > OUTPUT_STALL_SECONDS:
+            print("Monitor output is not playing; restarting the player", flush=True)
+            self.loop.quit()
+
+    def _watch_main_loop(self) -> None:
+        """Exit if the main loop stops running, so the agent starts a new player.
+
+        Every camera switch, slate and reconnect runs on the main loop; if a
+        GStreamer call ever blocks it, the screen would freeze indefinitely.
+        """
+        while True:
+            time.sleep(2)
+            if time.monotonic() - self.alive_at > MAIN_LOOP_STALL_SECONDS:
+                print("Monitor player stopped responding; restarting it", flush=True)
+                os._exit(3)
 
 
 def main() -> int:

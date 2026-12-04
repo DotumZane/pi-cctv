@@ -312,3 +312,55 @@ class SplashRecoveryTests(unittest.TestCase):
         with patch("cctv.monitor_player.time.monotonic", return_value=21.0):
             self.assertFalse(player._check_splash_output())
         player.loop.quit.assert_not_called()
+
+    def _gst_states(self):
+        gst = Mock()
+        gst.State.PLAYING, gst.State.PAUSED, gst.State.VOID_PENDING = "playing", "paused", "void"
+        gst.StateChangeReturn.FAILURE, gst.StateChangeReturn.SUCCESS = "failure", "success"
+        gst.MessageType.STATE_CHANGED, gst.MessageType.ERROR = "state-changed", "error"
+        gst.CLOCK_TIME_NONE = -1
+        return gst
+
+    def test_cameras_start_only_after_the_display_is_playing(self):
+        # A camera error during the display's start cancelled it and froze the
+        # screen on its first slate frame, so cameras wait until it plays.
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.Gst = self._gst_states()
+        player.pipeline = Mock()
+        player.pipeline.get_base_time.return_value = 1234
+        source = Mock()
+        player.cameras = {0: {"source": source, "owner": 0, "restarting": False},
+                          1: {"source": source, "owner": 0, "restarting": False}}
+        message = Mock(type="state-changed", src=player.pipeline)
+        message.parse_state_changed.return_value = ("paused", "playing", "void")
+        player._on_bus_message(None, message)
+        player._on_bus_message(None, message)
+        source.set_base_time.assert_called_once_with(1234)
+        source.set_state.assert_called_once_with("playing")
+
+    def test_paused_display_is_started_again_then_player_restarts(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.Gst = self._gst_states()
+        player.pipeline = Mock()
+        player.pipeline.get_state.return_value = ("failure", "paused", "void")
+        player.loop = Mock()
+        player.cameras = {}
+        player._check_output(100.0)
+        player._check_output(103.0)
+        player.pipeline.set_state.assert_called_once_with("playing")
+        player.loop.quit.assert_not_called()
+        player._check_output(116.0)
+        player.loop.quit.assert_called_once()
+        player.pipeline.get_state.return_value = ("success", "playing", "void")
+        player._check_output(117.0)
+        self.assertIsNone(player.not_playing_since)
+
+    def test_frozen_main_loop_exits_so_the_agent_restarts_the_player(self):
+        player = MonitorPlayer.__new__(MonitorPlayer)
+        player.alive_at = 0.0
+        with patch("cctv.monitor_player.time.sleep"), \
+                patch("cctv.monitor_player.time.monotonic", return_value=25.0), \
+                patch("cctv.monitor_player.os._exit", side_effect=SystemExit) as exit_:
+            with self.assertRaises(SystemExit):
+                player._watch_main_loop()
+        exit_.assert_called_once_with(3)
