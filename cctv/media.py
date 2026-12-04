@@ -43,7 +43,7 @@ OFFLINE_TEXT_YPOS = 0.8
 STANDBY_CAPS = "video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1,framerate=5/1"
 
 
-def _offline_branch(index: int, label: str, width: int, height: int, fps: int = 5) -> str:
+def _offline_branch(index: int, label: str, width: int, height: int) -> str:
     # The standby source keeps the display and its dashboard preview alive even
     # when the RTSP source has not connected or has stopped delivering frames.
     # It shows the RSG logo with the camera status underneath, so startup moves
@@ -51,13 +51,8 @@ def _offline_branch(index: int, label: str, width: int, height: int, fps: int = 
     # After a long outage the player switches cctv_saver_N to a black frame and
     # drifts the text, so a weekend offline cannot leave a ghost on the panel.
     # Both inputs share STANDBY_CAPS, so that switch never resets the display.
-    # In a 2x2 the slate runs at the 2x2's frame rate: the compositor waits for
-    # every visible tile, so a 5 fps slate made the camera tiles beside it
-    # arrive in bursts. Both pictures are made once and repeated by
-    # imagefreeze, so the higher rate costs only the text drawn over them.
     heading = gst_string(f"{label} — Camera offline")
-    still = STANDBY_CAPS.format(width=width, height=height).replace(",framerate=5/1", "")
-    caps = f"{still},framerate={fps}/1"
+    caps = STANDBY_CAPS.format(width=width, height=height)
     return (
         f"input-selector name=cctv_saver_{index} sync-streams=false ! "
         f"textoverlay name=cctv_offline_{index} text={heading} font-desc=\"Sans 20\" "
@@ -65,10 +60,8 @@ def _offline_branch(index: int, label: str, width: int, height: int, fps: int = 
         f"halignment=position valignment=position xpos=0.5 ypos={OFFLINE_TEXT_YPOS} line-alignment=center ! "
         "queue max-size-buffers=2 leaky=downstream ! "
         f"cctv_selector_{index}.sink_0 "
-        f"filesrc location={quote(SPLASH_IMAGE)} ! pngdec ! videoconvert ! videoscale add-borders=true ! "
-        f"videoconvert ! {still} ! imagefreeze is-live=true ! {caps} ! cctv_saver_{index}.sink_0 "
-        # The black screen stays a live source: with every tile a camera, the
-        # 2x2 compositor needs one to run at all (imagefreeze alone is not enough).
+        f"filesrc location={quote(SPLASH_IMAGE)} ! pngdec ! videoconvert ! imagefreeze is-live=true ! "
+        f"videoscale add-borders=true ! videoconvert ! {caps} ! cctv_saver_{index}.sink_0 "
         f"videotestsrc is-live=true pattern=black ! {caps} ! cctv_saver_{index}.sink_1"
     )
 
@@ -269,12 +262,8 @@ def quad_pipeline(stream_urls: list[str | None], width: int = 1920, height: int 
     scaling = (f"aspectratiocrop aspect-ratio={cell_width}/{cell_height} ! videoscale add-borders=false"
                if scale_mode == "fill" else "videoscale add-borders=true")
     empty_tile = (
-        # At the 2x2's rate: the compositor waits for every tile, so a slower
-        # empty tile made the camera tiles beside it arrive in bursts. (An
-        # imagefreeze feeding the compositor directly stalls it, so this tile
-        # is a live black source.)
         "videotestsrc is-live=true pattern=black ! "
-        f"video/x-raw,format=I420,width={cell_width},height={cell_height},pixel-aspect-ratio=1/1,framerate={QUAD_FPS}/1 ! "
+        f"video/x-raw,width={cell_width},height={cell_height},pixel-aspect-ratio=1/1,framerate=5/1 ! "
         'textoverlay text="No camera assigned" font-desc="Sans 16" halignment=center valignment=center ! '
         "queue max-size-buffers=2 leaky=downstream ! compositor.sink_{index}"
     )
@@ -294,7 +283,7 @@ def quad_pipeline(stream_urls: list[str | None], width: int = 1920, height: int 
         label = (camera_names or [])[index] if camera_names and index < len(camera_names) and camera_names[index] else _camera_label(url)
         branches.append(
             f"input-selector name=cctv_selector_{index} sync-streams=false ! compositor.sink_{index} "
-            f"{_offline_branch(index, label, cell_width, cell_height, QUAD_FPS)}"
+            f"{_offline_branch(index, label, cell_width, cell_height)}"
         )
         owner = owners[url]
         branches.append(

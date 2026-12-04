@@ -774,6 +774,9 @@ class MonitorPlayer:
                 element = element.get_parent()
             self.loop.quit()
         elif message.type == self.Gst.MessageType.EOS:
+            # Otherwise the player would stop without a word in the log.
+            source = message.src.get_name() if message.src is not None else "unknown"
+            print(f"Monitor pipeline reached end of stream (from {source}); restarting the player", flush=True)
             self.loop.quit()
 
     def _rebuild_player(self) -> bool:

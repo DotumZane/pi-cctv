@@ -1340,6 +1340,11 @@ class DeviceRuntime:
             return
         if signature == self.last_command and time.monotonic() < self.next_media_retry:
             return
+        for process in self.processes:
+            code = process.poll()
+            if code is not None:
+                # A negative code is the signal that ended it (-11 a crash, -9 killed).
+                print(f"Media pipeline for {self.device_id} exited with code {code}", flush=True)
         self.stop_media()
         self.last_command = signature
         self.preview_started_ns = time.time_ns()
