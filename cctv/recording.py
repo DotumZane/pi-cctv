@@ -410,7 +410,11 @@ class RecorderSupervisor:
                 recording_enabled = settings.get("recording_enabled", True)
                 space_available = recording_space_available(self.output_dir, int(settings.get("min_free_gb", 5)))
                 per_camera = settings.get("camera_recording", {})
-                today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                # FFmpeg names the day folder (-strftime) in local time, and the
+                # indexer reads it as local time, so pre-create the local day.
+                # (The UTC date left FFmpeg without a folder every evening on
+                # servers west of UTC, so recording failed until midnight.)
+                today = datetime.now().strftime("%Y-%m-%d")
                 desired: dict[str, tuple[int, int, int]] = {}
                 schedule_active = recording_schedule_active(settings.get("recording_schedule", {}))
                 if recording_enabled and space_available:

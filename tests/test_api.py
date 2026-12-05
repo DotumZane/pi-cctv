@@ -1042,3 +1042,13 @@ class ApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeviceDetailPageTests(unittest.TestCase):
+    def test_current_device_page_offers_remove_to_admins(self):
+        html = (Path(__file__).resolve().parents[1] / "cctv" / "dashboard.html").read_text()
+        # The later openDevice override is the page users see; it must keep the remove button.
+        current = html[html.index("openDevice=async function(id){const d=state.devices"):]
+        current = current[:current.index("\n")]
+        self.assertIn("removeDevice('${esc(d.id)}')", current)
+        self.assertIn("authUi.user?.role==='admin'", current)
